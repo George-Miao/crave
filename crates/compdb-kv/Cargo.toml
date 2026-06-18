@@ -1,0 +1,12 @@
+[package]
+name = "compdb-kv"
+description = "CompDB: an LSM-tree key-value database built on compio"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+compdb-io.workspace = true
+compdb-algo.workspace = true
+compio.workspace = true
+snafu.workspace = true
+bytes.workspace = true

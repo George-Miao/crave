@@ -1,0 +1,10 @@
+[package]
+name              = "compdb-algo"
+description       = "Data structures and algorithms for CompDB: memtable, bloom filter, block cache, compaction"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+snafu.workspace       = true
+bytes.workspace       = true
+xxhash-rust.workspace = true

@@ -1,0 +1,17 @@
+[workspace]
+members  = ["crates/*"]
+resolver = "3"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+
+[workspace.dependencies]
+compdb-io   = { path = "crates/compdb-io" }
+compdb-algo = { path = "crates/compdb-algo" }
+compdb-kv   = { path = "crates/compdb-kv" }
+compio      = { version = "0.19", features = ["runtime", "macros", "io", "fs", "signal", "dispatcher", "time"] }
+snafu       = "0.8"
+bytes       = "1"
+crc32fast   = "1"
+xxhash-rust = { version = "0.8", features = ["xxh3"] }

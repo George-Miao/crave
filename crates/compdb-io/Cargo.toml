@@ -1,0 +1,11 @@
+[package]
+name              = "compdb-io"
+description       = "I/O layer for CompDB: WAL, SSTable reader/writer, and compio-based file operations"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+compio.workspace    = true
+snafu.workspace     = true
+bytes.workspace     = true
+crc32fast.workspace = true
