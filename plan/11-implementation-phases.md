@@ -53,10 +53,10 @@
 
 **Goal**: Persistent metadata and crash recovery.
 
-- [ ] Implement `VersionEdit` encoding/decoding (including `PrevLogNumber` and `Snapshot` tags)
-- [ ] Implement `ManifestWriter` (open/create with `flock`, append version edits)
+- [x] Implement `VersionEdit` encoding/decoding (including `PrevLogNumber` and `Snapshot` tags)
+- [x] Implement `ManifestWriter` (open/create with `flock`, append version edits)
 - [ ] Implement manifest compaction (in-place: append snapshot record + truncate, preserving flock inode)
-- [ ] Implement `ManifestReader` (scan for last Snapshot tag, replay edits)
+- [x] Implement `ManifestReader` (scan for last Snapshot tag, replay edits)
 - [ ] Implement full recovery flow (flock MANIFEST → replay edits → find `log_number` + `prev_log_number` → replay WALs)
 - [ ] Implement orphan-file cleanup on recovery (delete `*.sst`/`*.wal` not referenced by the recovered Version)
 - [ ] Implement directory fsync after file create/rename/delete (durable file existence)
@@ -67,16 +67,16 @@
 
 **Goal**: Assemble the pieces into a working database.
 
-- [ ] Implement `Db { inner: Rc<DbInner> }` with `RefCell`/`Cell` interior mutability
-- [ ] All public methods take `&self`
-- [ ] Implement `Db::open` (recovery or fresh start)
-- [ ] Implement `Db::put` / `Db::delete` (WAL + memtable, using `InternalKey::lookup_key` for reads)
-- [ ] Implement `Db::get` (memtable → imm_memtable → L0 → L1..Lmax, returning owned `LookupResult`)
-- [ ] Enforce RefCell invariant: borrow guard dropped before every `.await`
-- [ ] Implement memtable flush (freeze → SSTable → manifest update → delete old WAL)
+- [x] Implement `Db { inner: Rc<DbInner> }` with `RefCell`/`Cell` interior mutability
+- [x] All public methods take `&self`
+- [x] Implement `Db::open` (recovery or fresh start)
+- [x] Implement `Db::put` / `Db::delete` (WAL + memtable, using `InternalKey::lookup_key` for reads)
+- [x] Implement `Db::get` (memtable → imm_memtable → L0 → L1..Lmax, returning owned `LookupResult`)
+- [x] Enforce RefCell invariant: borrow guard dropped before every `.await`
+- [x] Implement memtable flush (freeze → SSTable → manifest update → delete old WAL)
 - [ ] Implement write stall / backpressure (soft/hard L0 limits, pending-imm-memtable check)
-- [ ] Implement `WriteBatch` (inserted whole; threshold check only at batch boundary)
-- [ ] Integration tests: basic CRUD, persistence across restarts
+- [x] Implement `WriteBatch` (inserted whole; threshold check only at batch boundary)
+- [x] Integration tests: basic CRUD, persistence across restarts
 
 ## Phase 7: Block Cache & Table Cache
 
