@@ -37,16 +37,16 @@
 
 **Goal**: On-disk sorted file format.
 
-- [ ] Implement `BlockBuilder` (prefix compression, restart points)
-- [ ] Implement `Block` reader (binary search with restart points, `Block { data: Bytes, restarts: Vec<u32> }`)
-- [ ] Implement `SsTableWriter` (data blocks, index block, 40-byte footer) using `AsyncWriteAt` + `BufWriter`
-- [ ] Implement `SsTableReader` with `get(&self, key) -> Result<LookupResult>`
+- [x] Implement `BlockBuilder` (prefix compression, restart points)
+- [x] Implement `Block` reader (binary search with restart points, `Block { data: Bytes, restarts: Vec<u32> }`)
+- [x] Implement `SsTableWriter` (data blocks, index block, 40-byte footer) using `AsyncWriteAt` + `BufWriter`
+- [x] Implement `SsTableReader` with `get(&self, key) -> Result<LookupResult>`
   - `AsyncReadManagedAt` (buffer pool) for io_uring — zero-allocation block reads
   - `AsyncReadAt` fallback for non-io_uring platforms (compio handles transparently)
-- [ ] Implement bloom filter (builder with `Vec<u64>` hashes, reader — operates on **user keys** only)
+- [x] Implement bloom filter (builder with `Vec<u64>` hashes, reader — operates on **user keys** only)
 - [ ] Implement `AsyncKvIterator` for `SsTableIter` (async next)
 - [ ] Configure `ProactorBuilder::buffer_pool_buffer_len` to match SSTable block size
-- [ ] Unit tests: block roundtrip, SSTable write/read, bloom filter accuracy, footer magic
+- [x] Unit tests: block roundtrip, SSTable write/read, bloom filter accuracy, footer magic
 - [ ] Benchmark: SSTable read latency (managed vs owned buffers)
 
 ## Phase 5: Manifest & Recovery

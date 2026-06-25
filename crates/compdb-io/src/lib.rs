@@ -6,5 +6,6 @@
 //! - Manifest file persistence
 
 pub mod block;
+pub mod manifest;
 pub mod sstable;
 pub mod wal;

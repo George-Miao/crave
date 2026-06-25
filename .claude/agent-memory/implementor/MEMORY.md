@@ -1,1 +1,2 @@
 - [SSTable Implementation](compdb-io-sstable-impl.md) — Index key encoding, compio I/O patterns, bytewise vs logical ordering
+- [Manifest Implementation](compdb-io-manifest-implementation.md) — Phase 5 manifest module: Version, VersionEdit, ManifestWriter, ManifestReader using WAL record format
