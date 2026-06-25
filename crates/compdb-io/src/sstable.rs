@@ -200,6 +200,13 @@ impl SsTableWriter {
         })
     }
 
+    /// Returns the current byte offset (approximate file size so far).
+    ///
+    /// Useful for deciding when to split output during compaction.
+    pub fn current_size(&self) -> u64 {
+        self.offset
+    }
+
     /// Add a key-value entry to the SSTable.
     ///
     /// Keys MUST be added in ascending encoded bytewise order. The value should

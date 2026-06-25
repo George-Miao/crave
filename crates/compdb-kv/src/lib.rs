@@ -5,6 +5,7 @@
 //! exposing the public API for get, put, delete, scan, and batch operations.
 
 pub mod cache;
+pub mod compaction;
 pub mod db;
 pub mod iter;
 pub mod merge_iter;

@@ -470,6 +470,91 @@ impl Db {
         // 7. Clear imm_memtable.
         *self.inner.imm_memtable.borrow_mut() = None;
 
+        // 8. Run compaction if needed.
+        self.maybe_compact().await?;
+
+        Ok(())
+    }
+
+    /// Run compaction if needed. Called after flush.
+    ///
+    /// Checks whether any level exceeds its compaction threshold and, if so,
+    /// executes the compaction inline (on the current thread).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error`] on I/O failure during compaction.
+    async fn maybe_compact(&self) -> Result<(), Error> {
+        let task = {
+            let version = self.inner.version.borrow();
+            crate::compaction::pick_compaction(&version, &self.inner.options)
+        };
+        // RefCell borrow dropped — safe to await.
+
+        let Some(task) = task else { return Ok(()) };
+
+        // Reserve file numbers for output files (estimate: up to 100).
+        let file_num_start = alloc_file_number(&self.inner);
+        let reserved = 99u64;
+        self.inner
+            .next_file_number
+            .set(self.inner.next_file_number.get() + reserved);
+
+        let result = crate::compaction::execute_compaction(
+            &task,
+            &self.inner.table_cache,
+            &self.inner.path,
+            &self.inner.options,
+            file_num_start,
+        )
+        .await?;
+
+        if result.new_files.is_empty() && result.deleted_files.is_empty() {
+            return Ok(());
+        }
+
+        // Sync directory to make new SSTables durable.
+        compdb_io::util::sync_dir(&self.inner.path)
+            .await
+            .map_err(|e| Error::Io { source: e })?;
+
+        // Apply result as a VersionEdit.
+        let edit = VersionEdit {
+            new_files: result
+                .new_files
+                .iter()
+                .map(|m| (task.target_level, m.clone()))
+                .collect(),
+            deleted_files: result.deleted_files.clone(),
+            next_file_number: Some(self.inner.next_file_number.get()),
+            ..Default::default()
+        };
+
+        // Write edit to manifest.
+        let mut manifest = self
+            .inner
+            .manifest
+            .borrow_mut()
+            .take()
+            .expect("manifest writer missing");
+        manifest.add_edit(&edit).await?;
+        manifest.sync().await?;
+        *self.inner.manifest.borrow_mut() = Some(manifest);
+
+        // Update version.
+        {
+            let mut version_ref = self.inner.version.borrow_mut();
+            let new_version = version_ref.apply(&edit);
+            *version_ref = Rc::new(new_version);
+        }
+
+        // Delete obsolete files (best-effort).
+        for &(_, file_number) in &result.deleted_files {
+            let path = sst_path(&self.inner.path, file_number);
+            let _ = std::fs::remove_file(&path);
+            self.inner.table_cache.evict(file_number);
+        }
+
         Ok(())
     }
 

@@ -215,35 +215,38 @@ async fn many_writes_trigger_auto_flush() {
 }
 
 #[compio::test]
-async fn write_stall_on_l0_overflow() {
-    let dir = test_dir("write_stall");
+async fn compaction_triggered_by_many_flushes() {
+    let dir = test_dir("compaction_trigger");
 
-    // Very small memtable and low L0 trigger to hit the hard limit quickly.
+    // Small memtable + low L0 trigger to force compaction.
     let opts = Options {
-        memtable_size: 256,
-        l0_compaction_trigger: 2, // Hard limit = 2 * 2 = 4 L0 files.
+        memtable_size: 512,
+        l0_compaction_trigger: 2,
         ..Options::default()
     };
 
     let db = Db::open(&dir, opts).await.unwrap();
 
-    // Write enough data to create many L0 files and eventually stall.
-    let mut stalled = false;
-    for i in 0..200u32 {
-        let key = format!("key_{:06}", i);
-        let val = format!("val_{:06}_{}", i, "x".repeat(64));
-        match db.put(key.as_bytes(), val.as_bytes()).await {
-            Ok(()) => {}
-            Err(e) => {
-                let msg = format!("{e}");
-                assert!(msg.contains("write stall"), "unexpected error: {msg}");
-                stalled = true;
-                break;
-            }
-        }
+    // Write enough data to trigger multiple flushes then compaction.
+    let n = 50u32;
+    for i in 0..n {
+        let key = format!("ckey_{:06}", i);
+        let val = format!("cval_{:06}_{}", i, "x".repeat(64));
+        db.put(key.as_bytes(), val.as_bytes()).await.unwrap();
     }
 
-    assert!(stalled, "expected write stall to trigger");
+    // Verify all data still readable after compaction.
+    for i in 0..n {
+        let key = format!("ckey_{:06}", i);
+        let expected = format!("cval_{:06}_{}", i, "x".repeat(64));
+        let val = db.get(key.as_bytes()).await.unwrap();
+        assert_eq!(
+            val.as_deref(),
+            Some(expected.as_bytes()),
+            "key {} missing after compaction",
+            key
+        );
+    }
 
     cleanup(&dir);
 }
