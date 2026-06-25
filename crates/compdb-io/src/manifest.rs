@@ -565,6 +565,28 @@ impl ManifestWriter {
         self.emit_record(&payload).await
     }
 
+    /// Compact the manifest by appending a full snapshot of the current
+    /// version.
+    ///
+    /// The [`ManifestReader`] scans for the last snapshot record and replays
+    /// only subsequent edits, so appending a snapshot makes future recovery
+    /// faster by allowing the reader to skip all prior records.
+    ///
+    /// The file grows but never shrinks. Truncation is not performed because
+    /// the same inode (and any associated flock) must be preserved. If a crash
+    /// occurs after the snapshot is synced, recovery still works because it
+    /// finds the latest snapshot.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ManifestError::Io`] if the write or sync fails.
+    pub async fn compact(&mut self, current: &Version) -> Result<(), ManifestError> {
+        let snapshot_edit = current.to_snapshot_edit();
+        self.add_edit(&snapshot_edit).await?;
+        self.sync().await?;
+        Ok(())
+    }
+
     /// Sync the manifest file to disk.
     ///
     /// # Errors

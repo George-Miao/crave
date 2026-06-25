@@ -250,3 +250,44 @@ async fn compaction_triggered_by_many_flushes() {
 
     cleanup(&dir);
 }
+
+#[compio::test]
+async fn close_and_reopen() {
+    let dir = test_dir("close_reopen");
+
+    // First session: write data and explicitly close.
+    {
+        let db = Db::open(&dir, Options::default()).await.unwrap();
+        db.put(b"key", b"value").await.unwrap();
+        db.close().await.unwrap();
+    }
+
+    // Second session: reopen and verify the data survived.
+    {
+        let db = Db::open(&dir, Options::default()).await.unwrap();
+        let val = db.get(b"key").await.unwrap();
+        assert_eq!(val.as_deref(), Some(b"value" as &[u8]));
+    }
+
+    cleanup(&dir);
+}
+
+#[compio::test]
+async fn close_empty_db() {
+    let dir = test_dir("close_empty");
+
+    // Closing a freshly opened (empty) database should succeed.
+    {
+        let db = Db::open(&dir, Options::default()).await.unwrap();
+        db.close().await.unwrap();
+    }
+
+    // Should be re-openable.
+    {
+        let db = Db::open(&dir, Options::default()).await.unwrap();
+        let val = db.get(b"nope").await.unwrap();
+        assert_eq!(val, None);
+    }
+
+    cleanup(&dir);
+}

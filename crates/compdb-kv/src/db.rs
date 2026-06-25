@@ -565,6 +565,17 @@ impl Db {
             self.inner.table_cache.evict(file_number);
         }
 
+        // Compact the manifest: append a snapshot so future recovery is faster.
+        let current_version = self.inner.version.borrow().clone();
+        let mut manifest = self
+            .inner
+            .manifest
+            .borrow_mut()
+            .take()
+            .expect("manifest writer missing after compaction edit");
+        manifest.compact(&current_version).await?;
+        *self.inner.manifest.borrow_mut() = Some(manifest);
+
         Ok(())
     }
 
@@ -843,6 +854,39 @@ impl Db {
 
         Ok(crate::db_iter::DbIterator::new(merge, seq, end_bound))
     }
+
+    // -----------------------------------------------------------------------
+    // Lifecycle
+    // -----------------------------------------------------------------------
+
+    /// Close the database gracefully.
+    ///
+    /// Flushes the active memtable (if non-empty), syncs the manifest, and
+    /// releases the WAL and manifest file handles. After calling `close`,
+    /// subsequent write operations will panic on the missing WAL/manifest.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error`] on I/O failure during the final flush or manifest
+    /// sync.
+    pub async fn close(&self) -> Result<(), Error> {
+        // 1. Flush active memtable if non-empty.
+        if !self.inner.memtable.borrow().is_empty() {
+            self.flush().await?;
+        }
+
+        // 2. Take ownership of WAL to drop it (closes the file).
+        let _ = self.inner.wal.borrow_mut().take();
+
+        // 3. Sync and drop the manifest.
+        let manifest = self.inner.manifest.borrow_mut().take();
+        if let Some(manifest) = manifest {
+            manifest.sync().await?;
+            // Drop manifest (closes file).
+        }
+
+        Ok(())
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1109,6 +1153,40 @@ mod tests {
 
         let batch = WriteBatch::new();
         db.write(batch).await.unwrap();
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[compio::test]
+    async fn close_flushes_and_releases() {
+        let dir = test_dir("close");
+        let db = Db::open(&dir, Options::default()).await.unwrap();
+
+        db.put(b"before_close", b"val").await.unwrap();
+        db.close().await.unwrap();
+
+        // WAL and manifest handles should be released.
+        assert!(db.inner.wal.borrow().is_none());
+        assert!(db.inner.manifest.borrow().is_none());
+
+        // Reopen and verify the flushed data.
+        let db2 = Db::open(&dir, Options::default()).await.unwrap();
+        let result = db2.get(b"before_close").await.unwrap();
+        assert_eq!(result, Some(b"val".to_vec()));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[compio::test]
+    async fn close_empty_db_is_noop() {
+        let dir = test_dir("close_empty");
+        let db = Db::open(&dir, Options::default()).await.unwrap();
+
+        // Closing an empty database should succeed without error.
+        db.close().await.unwrap();
+
+        assert!(db.inner.wal.borrow().is_none());
+        assert!(db.inner.manifest.borrow().is_none());
 
         let _ = std::fs::remove_dir_all(&dir);
     }
