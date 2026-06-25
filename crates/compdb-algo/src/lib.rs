@@ -6,3 +6,9 @@
 //! - Block cache (LRU)
 //! - Compaction logic (leveled)
 //! - Shared types (InternalKey, ValueType, etc.)
+
+pub mod types;
+
+pub mod error;
+
+pub mod varint;
