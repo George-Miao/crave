@@ -12,3 +12,7 @@ pub mod types;
 pub mod error;
 
 pub mod varint;
+
+pub(crate) mod skiplist;
+
+pub mod memtable;
