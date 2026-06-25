@@ -851,4 +851,42 @@ mod tests {
         assert_eq!(decoded[1].key.value_type, ValueType::Delete);
         assert!(decoded[1].value.is_empty());
     }
+
+    #[compio::test]
+    async fn crash_recovery_wal_replay() {
+        let dir = test_dir("crash_recovery");
+        let path = dir.join("test.wal");
+
+        // Write entries.
+        let entries = vec![
+            WalEntry {
+                value_type: ValueType::Put,
+                user_key: b"key1".to_vec(),
+                value: b"val1".to_vec(),
+            },
+            WalEntry {
+                value_type: ValueType::Put,
+                user_key: b"key2".to_vec(),
+                value: b"val2".to_vec(),
+            },
+        ];
+        {
+            let mut writer = WalWriter::create(&path).await.unwrap();
+            writer
+                .append(SequenceNumber::new(1), &entries)
+                .await
+                .unwrap();
+            writer.sync().await.unwrap();
+            // "crash" by dropping without any further cleanup
+        }
+
+        // Recovery: reopen and read.
+        let reader = WalReader::open(&path).await.unwrap();
+        let recovered = reader.read_all().unwrap();
+        assert_eq!(recovered.len(), 2);
+        assert_eq!(recovered[0].key.user_key, b"key1");
+        assert_eq!(recovered[1].key.user_key, b"key2");
+
+        cleanup(&dir);
+    }
 }

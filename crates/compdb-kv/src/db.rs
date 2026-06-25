@@ -6,6 +6,7 @@
 
 use std::{
     cell::{Cell, RefCell},
+    collections::HashSet,
     path::{Path, PathBuf},
     rc::Rc,
 };
@@ -16,10 +17,12 @@ use compdb_algo::{
 };
 use compdb_io::{
     manifest::{ManifestError, ManifestReader, ManifestWriter, Version, VersionEdit},
-    sstable::{SsTableError, SsTableMeta, SsTableReader, SsTableWriter},
+    sstable::{SsTableError, SsTableMeta, SsTableWriter},
     wal::{WalEntry, WalError, WalReader, WalWriter},
 };
 use snafu::Snafu;
+
+use crate::table_cache::TableCache;
 
 // ---------------------------------------------------------------------------
 // Error type
@@ -175,6 +178,8 @@ struct DbInner {
     wal: RefCell<Option<WalWriter>>,
     /// Manifest writer. Same `Option` pattern as WAL.
     manifest: RefCell<Option<ManifestWriter>>,
+    /// LRU cache of open SSTable readers, bounded by `options.max_open_files`.
+    table_cache: TableCache,
     /// Monotonically increasing sequence number counter.
     last_sequence: Cell<u64>,
     /// Next file number.
@@ -276,10 +281,18 @@ impl Db {
     ///
     /// # Errors
     ///
-    /// Returns [`Error`] on WAL write failure or flush failure.
+    /// Returns [`Error`] on WAL write failure, flush failure, or if writes are
+    /// stalled due to excessive L0 file count.
     pub async fn write(&self, batch: WriteBatch) -> Result<(), Error> {
         if batch.is_empty() {
             return Ok(());
+        }
+
+        // Check write stall condition before accepting the write.
+        if self.should_stall() {
+            return Err(Error::Corruption {
+                message: "write stall: too many L0 files".to_string(),
+            });
         }
 
         // Assign sequence numbers.
@@ -375,6 +388,13 @@ impl Db {
             return Ok(());
         }
 
+        // Guard: if the immutable memtable is still occupied from a previous
+        // flush, we cannot proceed. In our single-threaded synchronous flush
+        // model this should not happen, but guard defensively.
+        if self.inner.imm_memtable.borrow().is_some() {
+            return Ok(());
+        }
+
         // 1. Freeze current memtable → move to imm_memtable.
         let frozen = {
             let mut memtable = self.inner.memtable.borrow_mut();
@@ -408,6 +428,11 @@ impl Db {
         // keeps state consistent in case of future changes).
         *self.inner.imm_memtable.borrow_mut() = Some(imm);
 
+        // Sync directory to make the new SSTable durable before updating manifest.
+        compdb_io::util::sync_dir(&self.inner.path)
+            .await
+            .map_err(|e| Error::Io { source: e })?;
+
         // 4. Update manifest with a VersionEdit.
         let new_seq = SequenceNumber::new(self.inner.last_sequence.get());
         let edit = VersionEdit {
@@ -440,6 +465,7 @@ impl Db {
         // 6. Delete old WAL (best-effort).
         let old_wal_path = wal_path(&self.inner.path, old_wal_num);
         let _ = std::fs::remove_file(old_wal_path);
+        let _ = compdb_io::util::sync_dir(&self.inner.path).await;
 
         // 7. Clear imm_memtable.
         *self.inner.imm_memtable.borrow_mut() = None;
@@ -450,6 +476,17 @@ impl Db {
     // -----------------------------------------------------------------------
     // Private helpers
     // -----------------------------------------------------------------------
+
+    /// Check if writes should be stalled due to backpressure.
+    ///
+    /// Stalling conditions:
+    /// - L0 file count >= `l0_compaction_trigger * 2` (hard limit to prevent
+    ///   unbounded L0 growth when compaction cannot keep up).
+    fn should_stall(&self) -> bool {
+        let version = self.inner.version.borrow();
+        let l0_count = version.levels.first().map_or(0, |l| l.len());
+        l0_count >= self.inner.options.l0_compaction_trigger * 2
+    }
 
     /// Create a fresh database (no existing MANIFEST).
     async fn create_fresh(path: PathBuf, options: Options) -> Result<Self, Error> {
@@ -466,6 +503,7 @@ impl Db {
         let manifest = ManifestWriter::create(path.join("MANIFEST"), &initial_version).await?;
 
         let inner = DbInner {
+            table_cache: TableCache::new(path.clone(), options.max_open_files),
             path,
             options,
             memtable: RefCell::new(MemTable::new()),
@@ -525,7 +563,11 @@ impl Db {
         let mut current_version = recovered_version.apply(&edit);
         current_version.next_file_number = next_file_number;
 
+        // Remove orphan files left by incomplete operations or crashes.
+        cleanup_orphans(&path, &current_version)?;
+
         let inner = DbInner {
+            table_cache: TableCache::new(path.clone(), options.max_open_files),
             path,
             options,
             memtable: RefCell::new(memtable),
@@ -597,14 +639,13 @@ impl Db {
         Ok(None)
     }
 
-    /// Open an SSTable and perform a point lookup.
+    /// Open an SSTable (via the table cache) and perform a point lookup.
     async fn search_sst(
         &self,
         meta: &SsTableMeta,
         lookup_key: &InternalKey,
     ) -> Result<LookupResult, Error> {
-        let path = sst_path(&self.inner.path, meta.file_number);
-        let reader = SsTableReader::open(&path).await?;
+        let reader = self.inner.table_cache.get_reader(meta.file_number).await?;
         let result = reader.get(lookup_key).await?;
         Ok(result)
     }
@@ -676,6 +717,58 @@ async fn write_memtable_to_sst(
 
     let meta = writer.finish(file_number).await?;
     Ok(meta)
+}
+
+/// Clean up orphan files left by crashes (e.g., half-written SSTables or
+/// stale WAL files).
+///
+/// Deletes any `*.sst` or `*.wal` file in the database directory that is not
+/// referenced by the recovered Version or is not a live WAL.
+fn cleanup_orphans(db_path: &Path, version: &Version) -> Result<(), Error> {
+    let live_sst_numbers: HashSet<u64> = version
+        .levels
+        .iter()
+        .flatten()
+        .map(|m| m.file_number)
+        .collect();
+
+    let live_wal_numbers: HashSet<u64> = {
+        let mut s = HashSet::new();
+        if version.log_number > 0 {
+            s.insert(version.log_number);
+        }
+        if version.prev_log_number > 0 {
+            s.insert(version.prev_log_number);
+        }
+        s
+    };
+
+    let entries = std::fs::read_dir(db_path).map_err(|e| Error::Io { source: e })?;
+    for entry in entries {
+        let entry = entry.map_err(|e| Error::Io { source: e })?;
+        let path = entry.path();
+        let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+            continue;
+        };
+        let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let Ok(file_number) = stem.parse::<u64>() else {
+            continue;
+        };
+
+        match ext {
+            "sst" if !live_sst_numbers.contains(&file_number) => {
+                let _ = std::fs::remove_file(&path);
+            }
+            "wal" if !live_wal_numbers.contains(&file_number) => {
+                let _ = std::fs::remove_file(&path);
+            }
+            _ => {}
+        }
+    }
+
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------

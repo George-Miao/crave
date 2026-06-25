@@ -8,4 +8,5 @@
 pub mod block;
 pub mod manifest;
 pub mod sstable;
+pub mod util;
 pub mod wal;

@@ -173,7 +173,8 @@ async fn many_writes_trigger_auto_flush() {
 
     // Use a small memtable to trigger automatic flush.
     let opts = Options {
-        memtable_size: 1024, // 1 KiB — will flush quickly.
+        memtable_size: 1024,        // 1 KiB — will flush quickly.
+        l0_compaction_trigger: 100, // Raise to avoid write stall in this test.
         ..Options::default()
     };
 
@@ -209,6 +210,40 @@ async fn many_writes_trigger_auto_flush() {
         sst_count > 0,
         "expected at least one SSTable after auto-flush"
     );
+
+    cleanup(&dir);
+}
+
+#[compio::test]
+async fn write_stall_on_l0_overflow() {
+    let dir = test_dir("write_stall");
+
+    // Very small memtable and low L0 trigger to hit the hard limit quickly.
+    let opts = Options {
+        memtable_size: 256,
+        l0_compaction_trigger: 2, // Hard limit = 2 * 2 = 4 L0 files.
+        ..Options::default()
+    };
+
+    let db = Db::open(&dir, opts).await.unwrap();
+
+    // Write enough data to create many L0 files and eventually stall.
+    let mut stalled = false;
+    for i in 0..200u32 {
+        let key = format!("key_{:06}", i);
+        let val = format!("val_{:06}_{}", i, "x".repeat(64));
+        match db.put(key.as_bytes(), val.as_bytes()).await {
+            Ok(()) => {}
+            Err(e) => {
+                let msg = format!("{e}");
+                assert!(msg.contains("write stall"), "unexpected error: {msg}");
+                stalled = true;
+                break;
+            }
+        }
+    }
+
+    assert!(stalled, "expected write stall to trigger");
 
     cleanup(&dir);
 }
