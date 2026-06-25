@@ -4,13 +4,13 @@
 
 **Goal**: Basic types, error handling, and project structure.
 
-- [ ] Set up workspace `Cargo.toml` with dependencies (see [13-dependencies.md](13-dependencies.md))
-- [ ] Define `types` module: `InternalKey`, `SequenceNumber`, `ValueType` (including `Seek` sentinel), `Entry`, `Options`, `Block`, `LookupResult`
-- [ ] Define `error` module with `snafu` error types
-- [ ] Implement `InternalKey` encoding/decoding, comparison (`Ord` + `PartialOrd`), and `lookup_key()` constructor
-- [ ] Implement `SequenceNumber` with 2^56 ceiling enforcement
-- [ ] Implement varint encoding/decoding utilities
-- [ ] Unit tests for all of the above
+- [x] Set up workspace `Cargo.toml` with dependencies (see [13-dependencies.md](13-dependencies.md))
+- [x] Define `types` module: `InternalKey`, `SequenceNumber`, `ValueType` (including `Seek` sentinel), `Entry`, `Options`, `Block`, `LookupResult`
+- [x] Define `error` module with `snafu` error types
+- [x] Implement `InternalKey` encoding/decoding, comparison (`Ord` + `PartialOrd`), and `lookup_key()` constructor
+- [x] Implement `SequenceNumber` with 2^56 ceiling enforcement
+- [x] Implement varint encoding/decoding utilities
+- [x] Unit tests for all of the above
 
 ## Phase 2: MemTable
 
