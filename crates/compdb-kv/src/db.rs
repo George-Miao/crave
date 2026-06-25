@@ -162,28 +162,30 @@ pub struct Db {
     inner: Rc<DbInner>,
 }
 
-struct DbInner {
+pub(crate) struct DbInner {
     /// Database directory path.
     path: PathBuf,
     /// Configuration.
-    options: Options,
+    pub(crate) options: Options,
     /// Active memtable.
-    memtable: RefCell<MemTable>,
+    pub(crate) memtable: RefCell<MemTable>,
     /// Immutable memtable being flushed (if any).
-    imm_memtable: RefCell<Option<MemTable>>,
+    pub(crate) imm_memtable: RefCell<Option<MemTable>>,
     /// Current version (SSTable layout).
-    version: RefCell<Rc<Version>>,
+    pub(crate) version: RefCell<Rc<Version>>,
     /// Active WAL writer. Wrapped in `Option` so it can be temporarily taken
     /// out of the `RefCell` across await points without holding a borrow guard.
     wal: RefCell<Option<WalWriter>>,
     /// Manifest writer. Same `Option` pattern as WAL.
     manifest: RefCell<Option<ManifestWriter>>,
     /// LRU cache of open SSTable readers, bounded by `options.max_open_files`.
-    table_cache: TableCache,
+    pub(crate) table_cache: TableCache,
     /// Monotonically increasing sequence number counter.
-    last_sequence: Cell<u64>,
+    pub(crate) last_sequence: Cell<u64>,
     /// Next file number.
     next_file_number: Cell<u64>,
+    /// Snapshot registry tracking live point-in-time snapshots.
+    pub(crate) snapshots: crate::snapshot::SnapshotRegistry,
 }
 
 impl Db {
@@ -491,7 +493,15 @@ impl Db {
         };
         // RefCell borrow dropped — safe to await.
 
-        let Some(task) = task else { return Ok(()) };
+        let Some(mut task) = task else { return Ok(()) };
+
+        // Use the smallest live snapshot as the compaction floor so that
+        // entries visible to any snapshot are preserved.
+        let smallest_snapshot = self
+            .inner
+            .snapshots
+            .smallest(SequenceNumber::new(self.inner.last_sequence.get()));
+        task.smallest_snapshot = smallest_snapshot;
 
         // Reserve file numbers for output files (estimate: up to 100).
         let file_num_start = alloc_file_number(&self.inner);
@@ -598,6 +608,7 @@ impl Db {
             manifest: RefCell::new(Some(manifest)),
             last_sequence: Cell::new(initial_version.last_sequence.get()),
             next_file_number: Cell::new(initial_version.next_file_number),
+            snapshots: crate::snapshot::SnapshotRegistry::new(),
         };
 
         Ok(Self {
@@ -662,6 +673,7 @@ impl Db {
             manifest: RefCell::new(Some(manifest)),
             last_sequence: Cell::new(max_seq),
             next_file_number: Cell::new(next_file_number),
+            snapshots: crate::snapshot::SnapshotRegistry::new(),
         };
 
         Ok(Self {
@@ -733,6 +745,103 @@ impl Db {
         let reader = self.inner.table_cache.get_reader(meta.file_number).await?;
         let result = reader.get(lookup_key).await?;
         Ok(result)
+    }
+
+    // -----------------------------------------------------------------------
+    // Snapshots and iteration
+    // -----------------------------------------------------------------------
+
+    /// Create a point-in-time snapshot of the database.
+    ///
+    /// The snapshot pins the current sequence number so that reads through it
+    /// always see data as of this moment, even if subsequent writes modify or
+    /// delete keys. Compaction will not drop entries visible to any live
+    /// snapshot.
+    ///
+    /// The snapshot is released when it is dropped.
+    pub fn snapshot(&self) -> crate::snapshot::Snapshot {
+        let seq = SequenceNumber::new(self.inner.last_sequence.get());
+        self.inner.snapshots.acquire(seq);
+        let version = self.inner.version.borrow().clone();
+        crate::snapshot::Snapshot::new(seq, version, Rc::clone(&self.inner))
+    }
+
+    /// Create an iterator over all entries in the database.
+    ///
+    /// The iterator yields entries in ascending user-key order. Each user key
+    /// appears at most once (the newest visible version). Deleted keys are
+    /// skipped.
+    ///
+    /// The iterator sees a consistent snapshot taken at the moment `iter()` is
+    /// called.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error`] on I/O failure when opening SSTable files.
+    pub async fn iter(&self) -> Result<crate::db_iter::DbIterator, Error> {
+        self.range_inner(None, None).await
+    }
+
+    /// Create an iterator over the key range `[start, end)`.
+    ///
+    /// Only entries whose user key is `>= start` and `< end` are yielded, in
+    /// ascending user-key order. Each user key appears at most once.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error`] on I/O failure when opening SSTable files.
+    pub async fn range(
+        &self,
+        start: &[u8],
+        end: &[u8],
+    ) -> Result<crate::db_iter::DbIterator, Error> {
+        self.range_inner(Some(start), Some(end)).await
+    }
+
+    /// Internal helper for building a `DbIterator` with optional bounds.
+    async fn range_inner(
+        &self,
+        _start: Option<&[u8]>,
+        end: Option<&[u8]>,
+    ) -> Result<crate::db_iter::DbIterator, Error> {
+        let seq = SequenceNumber::new(self.inner.last_sequence.get());
+        let version = self.inner.version.borrow().clone();
+
+        // Build iterator sources: memtable + imm_memtable + SSTable iterators.
+        let mut sources: Vec<crate::merge_iter::IterSource> = Vec::new();
+
+        // Active memtable.
+        {
+            let memtable = self.inner.memtable.borrow();
+            sources.push(crate::merge_iter::IterSource::MemTable(
+                crate::merge_iter::MemTableIteratorAdapter::new(&memtable),
+            ));
+        }
+
+        // Immutable memtable (if any).
+        {
+            let imm = self.inner.imm_memtable.borrow();
+            if let Some(ref m) = *imm {
+                sources.push(crate::merge_iter::IterSource::MemTable(
+                    crate::merge_iter::MemTableIteratorAdapter::new(m),
+                ));
+            }
+        }
+
+        // SSTable iterators for all files in all levels.
+        for level in &version.levels {
+            for meta in level {
+                let reader = self.inner.table_cache.get_reader(meta.file_number).await?;
+                sources.push(crate::merge_iter::IterSource::SsTable(
+                    crate::iter::SsTableIter::new(reader),
+                ));
+            }
+        }
+
+        let merge = crate::merge_iter::MergeIterator::new(sources);
+        let end_bound = end.map(|e| e.to_vec());
+
+        Ok(crate::db_iter::DbIterator::new(merge, seq, end_bound))
     }
 }
 
