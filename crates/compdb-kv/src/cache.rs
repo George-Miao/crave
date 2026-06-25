@@ -271,6 +271,12 @@ pub struct BlockCache {
     inner: RefCell<Inner>,
 }
 
+impl std::fmt::Debug for BlockCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BlockCache").finish_non_exhaustive()
+    }
+}
+
 impl BlockCache {
     /// Create a new `BlockCache` with the given byte capacity.
     ///

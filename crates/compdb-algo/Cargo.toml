@@ -4,6 +4,9 @@ description       = "Data structures and algorithms for CompDB: memtable, bloom 
 version.workspace = true
 edition.workspace = true
 
+[lints]
+workspace = true
+
 [dependencies]
 snafu.workspace       = true
 bytes.workspace       = true

@@ -170,6 +170,16 @@ pub struct SsTableWriter {
     entry_count: u64,
 }
 
+impl std::fmt::Debug for SsTableWriter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SsTableWriter")
+            .field("offset", &self.offset)
+            .field("block_size", &self.block_size)
+            .field("entry_count", &self.entry_count)
+            .finish_non_exhaustive()
+    }
+}
+
 impl SsTableWriter {
     /// Create a new SSTable file at the given path.
     ///
@@ -409,6 +419,15 @@ pub struct SsTableReader {
     bloom_filter: Option<BloomFilter>,
 }
 
+impl std::fmt::Debug for SsTableReader {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SsTableReader")
+            .field("file_size", &self.file_size)
+            .field("has_bloom_filter", &self.bloom_filter.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
 impl SsTableReader {
     /// Open an existing SSTable file for reading.
     ///
@@ -432,6 +451,9 @@ impl SsTableReader {
             .map_err(|e| SsTableError::Io { source: e })?;
         let file_size = metadata.len();
 
+        // FOOTER_SIZE is small (40 bytes); file_size is u64. On 32-bit targets
+        // this could truncate, but we only target 64-bit.
+        #[allow(clippy::cast_possible_truncation)]
         if (file_size as usize) < FOOTER_SIZE {
             return Err(SsTableError::Corruption {
                 message: format!(
@@ -600,11 +622,15 @@ impl SsTableReader {
 
     /// Read a block at the given handle, verify CRC, and decode.
     async fn read_block_at(file: &File, handle: BlockHandle) -> Result<Block, SsTableError> {
-        let total_size = handle.size as usize + BLOCK_TRAILER_SIZE;
+        // Block sizes are bounded by target block size (typically 4 KiB),
+        // which fits in usize on all supported platforms.
+        #[allow(clippy::cast_possible_truncation)]
+        let block_size = handle.size as usize;
+        let total_size = block_size + BLOCK_TRAILER_SIZE;
         let raw = Self::read_bytes_at(file, handle.offset, total_size).await?;
 
-        let block_data = &raw[..handle.size as usize];
-        let trailer = &raw[handle.size as usize..];
+        let block_data = &raw[..block_size];
+        let trailer = &raw[block_size..];
 
         // Verify CRC: crc32(block_data + compression_byte)
         let compression_byte = trailer[0];
@@ -633,11 +659,13 @@ impl SsTableReader {
 
     /// Read raw block data without the trailer (for bloom filter data).
     async fn read_raw_block(file: &File, handle: BlockHandle) -> Result<Vec<u8>, SsTableError> {
-        let total_size = handle.size as usize + BLOCK_TRAILER_SIZE;
+        #[allow(clippy::cast_possible_truncation)]
+        let block_size = handle.size as usize;
+        let total_size = block_size + BLOCK_TRAILER_SIZE;
         let raw = Self::read_bytes_at(file, handle.offset, total_size).await?;
 
-        let block_data = &raw[..handle.size as usize];
-        let trailer = &raw[handle.size as usize..];
+        let block_data = &raw[..block_size];
+        let trailer = &raw[block_size..];
 
         // Verify CRC.
         let compression_byte = trailer[0];

@@ -49,6 +49,14 @@ pub struct DbIterator {
     done: bool,
 }
 
+impl std::fmt::Debug for DbIterator {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DbIterator")
+            .field("done", &self.done)
+            .finish_non_exhaustive()
+    }
+}
+
 impl DbIterator {
     /// Create a new `DbIterator` wrapping the given merge iterator.
     pub(crate) fn new(

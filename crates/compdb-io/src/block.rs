@@ -68,6 +68,7 @@ pub enum BlockError {
 /// Keys must be added in sorted order. Every `restart_interval` entries, a full
 /// key is stored (no prefix sharing) to enable binary search over restart
 /// points.
+#[derive(Debug)]
 pub struct BlockBuilder {
     /// Accumulated block data (entries with prefix compression).
     buffer: Vec<u8>,
@@ -119,6 +120,9 @@ impl BlockBuilder {
     pub fn add(&mut self, key: &[u8], value: &[u8]) {
         let shared = if self.entries_since_restart >= self.restart_interval {
             // Start a new restart point.
+            // Block size is bounded by the target block size (typically 4 KiB),
+            // so the buffer length always fits in u32.
+            #[allow(clippy::cast_possible_truncation)]
             self.restarts.push(self.buffer.len() as u32);
             self.entries_since_restart = 0;
             0
@@ -131,8 +135,13 @@ impl BlockBuilder {
         let value_len = value.len();
 
         // Encode: shared_len | unshared_len | value_len | key_delta | value
+        // Key and value lengths are bounded by block size (typically 4 KiB),
+        // so they always fit in u32.
+        #[allow(clippy::cast_possible_truncation)]
         encode_varint_u32(shared as u32, &mut self.buffer);
+        #[allow(clippy::cast_possible_truncation)]
         encode_varint_u32(unshared as u32, &mut self.buffer);
+        #[allow(clippy::cast_possible_truncation)]
         encode_varint_u32(value_len as u32, &mut self.buffer);
         self.buffer.extend_from_slice(&key[shared..]);
         self.buffer.extend_from_slice(value);
@@ -174,6 +183,9 @@ impl BlockBuilder {
             self.buffer.extend_from_slice(&offset.to_le_bytes());
         }
         // Append num_restarts.
+        // Number of restart points is bounded by entries / restart_interval,
+        // which is bounded by block size. Always fits in u32.
+        #[allow(clippy::cast_possible_truncation)]
         let num_restarts = self.restarts.len() as u32;
         self.buffer.extend_from_slice(&num_restarts.to_le_bytes());
         self.buffer
@@ -262,6 +274,7 @@ pub fn block_search(block: &Block, target: &[u8]) -> Option<Vec<u8>> {
 /// Iterator over entries in a block.
 ///
 /// Supports sequential iteration and seeking via restart-point binary search.
+#[derive(Debug)]
 pub struct BlockIter {
     /// Raw block data (includes entries + restart trailer).
     data: Bytes,

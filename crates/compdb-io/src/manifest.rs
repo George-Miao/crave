@@ -318,6 +318,8 @@ impl VersionEdit {
 
         for (level, meta) in &self.new_files {
             buf.push(TAG_NEW_FILE);
+            // Level number is bounded by MAX_LEVELS (small constant), fits in u32.
+            #[allow(clippy::cast_possible_truncation)]
             buf.extend_from_slice(&(*level as u32).to_le_bytes());
             buf.extend_from_slice(&meta.file_number.to_le_bytes());
             buf.extend_from_slice(&meta.file_size.to_le_bytes());
@@ -325,12 +327,15 @@ impl VersionEdit {
             // Encode smallest key.
             let mut key_buf = Vec::new();
             meta.smallest_key.encode_to(&mut key_buf);
+            // Encoded key length is bounded by key size limits, fits in u32.
+            #[allow(clippy::cast_possible_truncation)]
             buf.extend_from_slice(&(key_buf.len() as u32).to_le_bytes());
             buf.extend_from_slice(&key_buf);
 
             // Encode largest key.
             key_buf.clear();
             meta.largest_key.encode_to(&mut key_buf);
+            #[allow(clippy::cast_possible_truncation)]
             buf.extend_from_slice(&(key_buf.len() as u32).to_le_bytes());
             buf.extend_from_slice(&key_buf);
 
@@ -339,6 +344,7 @@ impl VersionEdit {
 
         for &(level, file_number) in &self.deleted_files {
             buf.push(TAG_DELETE_FILE);
+            #[allow(clippy::cast_possible_truncation)]
             buf.extend_from_slice(&(level as u32).to_le_bytes());
             buf.extend_from_slice(&file_number.to_le_bytes());
         }
@@ -496,6 +502,15 @@ pub struct ManifestWriter {
     block_offset: usize,
 }
 
+impl std::fmt::Debug for ManifestWriter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ManifestWriter")
+            .field("file_offset", &self.file_offset)
+            .field("block_offset", &self.block_offset)
+            .finish_non_exhaustive()
+    }
+}
+
 impl ManifestWriter {
     /// Create a new manifest file, writing the initial version as a snapshot.
     ///
@@ -549,6 +564,8 @@ impl ManifestWriter {
         Ok(Self {
             file,
             file_offset: file_size,
+            // File size modulo BLOCK_SIZE always fits in usize.
+            #[allow(clippy::cast_possible_truncation)]
             block_offset: (file_size as usize) % BLOCK_SIZE,
         })
     }
@@ -671,6 +688,7 @@ impl ManifestWriter {
 ///
 /// The reader loads the entire manifest into memory, parses all records,
 /// identifies the last snapshot, and replays subsequent edits.
+#[derive(Debug)]
 pub struct ManifestReader;
 
 impl ManifestReader {
@@ -723,6 +741,8 @@ impl ManifestReader {
 /// Returns the header bytes: CRC32(4 LE) + length(2 LE) + type(1).
 fn encode_record_header(record_type: RecordType, payload: &[u8]) -> [u8; HEADER_SIZE] {
     let type_byte = record_type as u8;
+    // Payload length is bounded by BLOCK_SIZE (32 KiB) which fits in u16.
+    #[allow(clippy::cast_possible_truncation)]
     let length = payload.len() as u16;
 
     // CRC covers type byte + payload.

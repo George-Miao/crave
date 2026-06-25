@@ -31,6 +31,7 @@ use crate::iter::{AsyncKvIterator, SsTableIter};
 /// Since memtable access is synchronous, this collects all entries upfront
 /// (in sorted internal-key order) and yields them one by one. The memtable is
 /// only borrowed during construction.
+#[derive(Debug)]
 pub struct MemTableIteratorAdapter {
     /// Pre-collected entries in internal-key order.
     entries: Vec<Entry>,
@@ -75,6 +76,7 @@ impl AsyncKvIterator for MemTableIteratorAdapter {
 ///
 /// Since [`AsyncKvIterator`] uses `async fn` and is not dyn-compatible, this
 /// enum provides concrete dispatch over the known iterator types.
+#[derive(Debug)]
 pub enum IterSource {
     /// A memtable iterator adapter.
     MemTable(MemTableIteratorAdapter),
@@ -85,6 +87,7 @@ pub enum IterSource {
 }
 
 /// A simple in-memory iterator over a pre-built entry vector.
+#[derive(Debug)]
 pub struct VecIterator {
     entries: Vec<Entry>,
     pos: usize,
@@ -181,6 +184,15 @@ pub struct MergeIterator {
     heap: BinaryHeap<Reverse<HeapEntry>>,
     /// Whether we have loaded the first entry from each source.
     initialized: bool,
+}
+
+impl std::fmt::Debug for MergeIterator {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MergeIterator")
+            .field("sources", &self.sources.len())
+            .field("initialized", &self.initialized)
+            .finish_non_exhaustive()
+    }
 }
 
 impl MergeIterator {

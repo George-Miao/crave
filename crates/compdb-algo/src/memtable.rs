@@ -27,6 +27,15 @@ pub struct MemTable {
     approximate_size: Cell<usize>,
 }
 
+impl std::fmt::Debug for MemTable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MemTable")
+            .field("len", &self.entries.len())
+            .field("approximate_size", &self.approximate_size.get())
+            .finish()
+    }
+}
+
 impl MemTable {
     /// Creates a new, empty memtable.
     pub fn new() -> Self {
@@ -113,6 +122,12 @@ impl Default for MemTable {
 pub struct MemTableIter<'a> {
     /// The underlying skip list iterator.
     inner: SkipListIter<'a, InternalKey, Vec<u8>>,
+}
+
+impl std::fmt::Debug for MemTableIter<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MemTableIter").finish_non_exhaustive()
+    }
 }
 
 impl<'a> MemTableIter<'a> {

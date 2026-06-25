@@ -4,6 +4,9 @@ description       = "I/O layer for CompDB: WAL, SSTable reader/writer, and compi
 version.workspace = true
 edition.workspace = true
 
+[lints]
+workspace = true
+
 [dependencies]
 compdb-algo.workspace = true
 compio.workspace      = true

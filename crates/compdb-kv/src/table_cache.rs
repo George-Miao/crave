@@ -198,6 +198,14 @@ pub struct TableCache {
     db_path: PathBuf,
 }
 
+impl std::fmt::Debug for TableCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TableCache")
+            .field("db_path", &self.db_path)
+            .finish_non_exhaustive()
+    }
+}
+
 impl TableCache {
     /// Create a new table cache.
     ///

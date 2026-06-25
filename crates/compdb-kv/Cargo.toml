@@ -4,6 +4,9 @@ description = "CompDB: an LSM-tree key-value database built on compio"
 version.workspace = true
 edition.workspace = true
 
+[lints]
+workspace = true
+
 [dependencies]
 compdb-io.workspace = true
 compdb-algo.workspace = true

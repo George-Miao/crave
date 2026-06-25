@@ -162,6 +162,12 @@ pub struct Db {
     inner: Rc<DbInner>,
 }
 
+impl std::fmt::Debug for Db {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Db").finish_non_exhaustive()
+    }
+}
+
 pub(crate) struct DbInner {
     /// Database directory path.
     path: PathBuf,

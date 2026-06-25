@@ -10,6 +10,7 @@ use xxhash_rust::xxh3::xxh3_64;
 ///
 /// Keys are hashed with xxh3 and stored as 64-bit hashes. When [`Self::finish`]
 /// is called, the filter bitset is constructed using double-hashing.
+#[derive(Debug)]
 pub struct BloomFilterBuilder {
     bits_per_key: usize,
     /// Full 64-bit hashes of added keys.
@@ -60,6 +61,7 @@ impl BloomFilterBuilder {
 ///
 /// Returns `false` → key is definitely NOT present.
 /// Returns `true` → key MAY be present (false positive possible).
+#[derive(Debug)]
 pub struct BloomFilter {
     /// The filter bitset.
     data: Vec<u8>,
@@ -91,7 +93,7 @@ impl BloomFilter {
             return false;
         }
 
-        let num_bits = (self.data.len() as u32) * 8;
+        let num_bits = u32::try_from(self.data.len()).expect("bloom filter data too large") * 8;
         let hash = xxh3_64(key);
 
         for bit_pos in probe_positions(hash, self.num_hash_functions, num_bits) {
@@ -108,6 +110,7 @@ impl BloomFilter {
 ///
 /// `k = round(bits_per_key * ln(2))`, clamped to `[1, 30]`.
 fn compute_k(bits_per_key: usize) -> u8 {
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     let k = (bits_per_key as f64 * 0.69).round() as u8;
     k.clamp(1, 30)
 }
@@ -117,7 +120,7 @@ fn compute_k(bits_per_key: usize) -> u8 {
 /// `num_bits = max(key_count * bits_per_key, 64)`, rounded up to next multiple
 /// of 8.
 fn compute_num_bits(key_count: usize, bits_per_key: usize) -> u32 {
-    let raw = (key_count * bits_per_key).max(64) as u32;
+    let raw = u32::try_from((key_count * bits_per_key).max(64)).expect("bloom filter too large");
     // Round up to next multiple of 8.
     raw.div_ceil(8) * 8
 }
@@ -127,7 +130,9 @@ fn compute_num_bits(key_count: usize, bits_per_key: usize) -> u32 {
 /// Splits a 64-bit hash into two 32-bit halves and uses them to simulate `k`
 /// independent hash functions.
 fn probe_positions(hash: u64, k: u8, num_bits: u32) -> impl Iterator<Item = u32> {
+    #[allow(clippy::cast_possible_truncation)]
     let h1 = hash as u32;
+    #[allow(clippy::cast_possible_truncation)]
     let h2 = (hash >> 32) as u32;
     (0..k).map(move |i| h1.wrapping_add(h2.wrapping_mul(u32::from(i))) % num_bits)
 }

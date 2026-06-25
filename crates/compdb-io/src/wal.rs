@@ -136,6 +136,15 @@ pub struct WalWriter {
     block_offset: usize,
 }
 
+impl std::fmt::Debug for WalWriter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WalWriter")
+            .field("file_offset", &self.file_offset)
+            .field("block_offset", &self.block_offset)
+            .finish_non_exhaustive()
+    }
+}
+
 impl WalWriter {
     /// Create a new WAL file at the given path.
     ///
@@ -263,6 +272,7 @@ impl WalWriter {
 /// The reader loads the entire WAL into memory and then parses all records
 /// sequentially. This is appropriate because WAL files are bounded by the
 /// memtable size (typically ≤ 64 MiB).
+#[derive(Debug)]
 pub struct WalReader {
     /// Complete file contents.
     data: Vec<u8>,
@@ -435,12 +445,17 @@ fn encode_batch_payload(seq: SequenceNumber, entries: &[WalEntry]) -> Vec<u8> {
 
     let mut buf = Vec::with_capacity(size);
     buf.extend_from_slice(&seq.get().to_le_bytes());
+    // Entry count is bounded by batch size which fits in u32.
+    #[allow(clippy::cast_possible_truncation)]
     buf.extend_from_slice(&(entries.len() as u32).to_le_bytes());
 
     for entry in entries {
         buf.push(entry.value_type as u8);
+        // Key and value lengths are bounded by the memtable size, fitting in u32.
+        #[allow(clippy::cast_possible_truncation)]
         buf.extend_from_slice(&(entry.user_key.len() as u32).to_le_bytes());
         buf.extend_from_slice(&entry.user_key);
+        #[allow(clippy::cast_possible_truncation)]
         buf.extend_from_slice(&(entry.value.len() as u32).to_le_bytes());
         buf.extend_from_slice(&entry.value);
     }
@@ -540,6 +555,8 @@ fn decode_batch_payload(data: &[u8]) -> Result<Vec<Entry>, WalError> {
 /// Returns the header bytes: CRC32(4 LE) + length(2 LE) + type(1).
 fn encode_record_header(record_type: RecordType, payload: &[u8]) -> [u8; HEADER_SIZE] {
     let type_byte = record_type as u8;
+    // Payload length is bounded by BLOCK_SIZE (32 KiB) which fits in u16.
+    #[allow(clippy::cast_possible_truncation)]
     let length = payload.len() as u16;
 
     // CRC covers type byte + payload.

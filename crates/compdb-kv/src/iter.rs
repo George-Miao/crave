@@ -90,6 +90,12 @@ pub struct SsTableIter {
     state: IterState,
 }
 
+impl std::fmt::Debug for SsTableIter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SsTableIter").finish_non_exhaustive()
+    }
+}
+
 impl SsTableIter {
     /// Create an iterator that starts at the first entry of the SSTable.
     ///

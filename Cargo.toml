@@ -15,3 +15,19 @@ snafu       = "0.8"
 bytes       = "1"
 crc32fast   = "1"
 xxhash-rust = { version = "0.8", features = ["xxh3"] }
+
+[workspace.lints.clippy]
+undocumented_unsafe_blocks = "warn"
+cast_possible_truncation   = "deny"
+cast_possible_wrap         = "deny"
+cast_sign_loss             = "deny"
+module_inception           = "allow"
+enum_variant_names         = "allow"
+unwrap_used                = "deny"
+
+[workspace.lints.rust]
+missing_debug_implementations = "warn"
+
+[workspace.lints.rustdoc]
+private_intra_doc_links = "allow"
+broken_intra_doc_links  = "deny"
