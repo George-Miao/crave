@@ -126,7 +126,7 @@
 **Goal**: Production readiness.
 
 - [ ] Compression support (optional: lz4 or snappy for blocks)
-- [ ] Proper `Db::close` with `CancelToken`-based graceful shutdown
+- [x] Proper `Db::close` with graceful shutdown
 - [ ] `ProactorBuilder` tuning: `single_issuer`, `coop_taskrun`, `defer_taskrun`
 - [ ] Optional SQPOLL mode for ultra-low-latency deployments
 - [ ] Vectored I/O (`IoVectoredBuf`) for WAL batch writes
