@@ -2,7 +2,7 @@
 
 ## Overview
 
-Compio provides several advanced features beyond basic `AsyncReadAt`/`AsyncWriteAt` that map extremely well to a KV database's access patterns. This document details how CraveDB will use them.
+Compio provides several advanced features beyond basic `AsyncReadAt`/`AsyncWriteAt` that map extremely well to a KV database's access patterns. This document details how Crave will use them.
 
 ---
 
@@ -213,7 +213,7 @@ impl Db {
 
 In completion-based I/O, buffers are **owned by the kernel** during the operation. The `IoBuf`/`IoBufMut` traits enforce this via the `'static` bound — no borrows allowed during I/O.
 
-### Design Implications for CraveDB
+### Design Implications for Crave
 
 1. **Block Cache stores owned buffers**: Cache entries hold `Vec<u8>` or `Bytes` (both impl `IoBuf`), not references
 
@@ -259,7 +259,7 @@ async fn write_batch_vectored(&mut self, records: &[Vec<u8>]) -> Result<()> {
 
 ## Summary: Feature → Component Mapping
 
-| Compio Feature | CraveDB Component | Benefit |
+| Compio Feature | Crave Component | Benefit |
 | --- | --- | --- |
 | `BufferPool` + `AsyncReadManagedAt` | SSTable block reads | Zero-allocation reads, kernel buffer selection |
 | `AsyncReadMultiAt` | Compaction, range scan | Single SQE → stream of blocks |

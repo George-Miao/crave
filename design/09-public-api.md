@@ -2,9 +2,9 @@
 
 ## Interaction Modes
 
-1. **Embedded library** (`cravedb` crate) — link directly into your application. Reads and writes go straight to the database directory via compio async I/O. Exposes the async interface defined below.
+1. **Embedded library** — link directly into your application. Reads and writes go straight to the database directory via compio async I/O. Exposes the async interface defined below.
 
-2. **Standalone binary** (`cravedb-server`, TBD) — a separate process that wraps the embedded library and exposes it over a wire protocol. Clients communicate via network. Details to be discussed later.
+2. **Standalone binary** — a separate process that wraps the embedded library and exposes it over a wire protocol. Clients communicate via network.
 
 ---
 
@@ -194,10 +194,10 @@ pub enum Error {
 ## Usage Example
 
 ```rust
-use cravedb::{Db, Options, WriteBatch};
+use crave::{Db, Options, WriteBatch};
 
 #[compio::main]
-async fn main() -> Result<(), cravedb::Error> {
+async fn main() -> Result<(), crave::Error> {
     let db = Db::open("./my_database", Options::default()).await?;
 
     // Point operations (all &self — no mut needed)

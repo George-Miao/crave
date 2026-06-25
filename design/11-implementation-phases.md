@@ -121,13 +121,53 @@
 - [x] Ensure snapshots prevent premature tombstone/value deletion in compaction
 - [x] Integration tests: iteration correctness, snapshot isolation
 
-## Phase 10: Polish & Optimization
+## Phase 10: Standalone Server (feature = "remote")
+
+**Goal**: Standalone binary that wraps the embedded library and exposes it over a wire protocol (TCP/QUIC).
+
+All code in this phase is gated behind `#[cfg(feature = "remote")]`.
+
+### Wire Protocol & Network (`src/remote/protocol.rs`, `src/remote/server.rs`)
+
+- [x] Add `deku` (0.18, default features minus `bits`) to `[dependencies]` under `optional = true`
+- [x] Add `clap` (4, features: `derive`) to `[dependencies]` under `optional = true`
+- [x] Add `compio` `net` feature under the `remote` feature gate
+- [x] Define `remote` feature in `Cargo.toml`: enables `deku`, `clap`, `compio/net`, `futures-util`
+- [x] Add `[[bin]]` target `crave` with `required-features = ["remote"]`
+- [x] Define `FrameHeader` struct with `#[derive(DekuRead, DekuWrite)]` (16 bytes, big-endian)
+- [x] Define `Magic`, `Opcode`, `Status` enums with `#[deku(id_type = "u8")]`
+- [x] Define payload structs (`BatchPayload`, `ScanDescriptor`, `ScanEntry`, `HelloRequest`, `HelloResponse`) with deku derives
+- [x] Implement `compio::io::framed::frame::Framer` — reads 16-byte header, extracts `body_length` to determine frame boundary
+- [x] Implement `compio::io::framed::codec::Encoder`/`Decoder` using `deku` `from_bytes`/`to_bytes`
+- [x] Implement `Server` struct: `TcpListener` accept loop, spawn per-connection handler task
+- [x] Per-connection handler: wrap stream in `Framed`, decode requests, dispatch to `Db` methods, encode responses
+- [ ] Handle pipelining: process requests in order, write responses in order (matched by request_id)
+- [x] Implement resource limits: max body size (reject oversized frames), max concurrent iterators per connection, idle timeout
+- [ ] Server-side iterator registry: `HashMap<u32, DbIterator>` per connection, bounded to 64
+- [ ] Server-side snapshot registry: `HashMap<u64, Snapshot>` per connection
+- [x] Unit tests: roundtrip encode/decode for all frame types via deku
+- [ ] Integration test: start server, connect client, exercise Get/Put/Delete/Scan over TCP
+
+### CLI & Configuration (`src/cli.rs`)
+
+- [x] Define `#[derive(clap::Parser)]` struct `Cli` with subcommands: `serve`
+- [x] `serve` subcommand args: `--bind` (addr:port), `--data-dir` (path), `--quic` (flag), `--tls-cert`, `--tls-key`
+- [x] Map CLI args to `Options` + server config
+- [ ] Implement config file support (optional): TOML config at `<data-dir>/crave.toml`, CLI overrides
+
+### Binary Entry Point (`src/main.rs`)
+
+- [x] `#[compio::main]` entry point
+- [x] Parse CLI, open `Db`, start `Server`, register signal handler (`compio::signal`) for graceful shutdown
+- [x] On SIGINT/SIGTERM: stop accepting, `Db::close()`, exit
+
+## Phase 11: Polish & Optimization
 
 **Goal**: Production readiness.
 
 - [ ] Compression support (optional: lz4 or snappy for blocks)
 - [x] Proper `Db::close` with graceful shutdown
-- [ ] `ProactorBuilder` tuning: `single_issuer`, `coop_taskrun`, `defer_taskrun`
+- [x] `ProactorBuilder` tuning: `single_issuer`, `coop_taskrun`, `defer_taskrun` (via `#[compio::main]` attributes in `src/main.rs`)
 - [ ] Optional SQPOLL mode for ultra-low-latency deployments
 - [ ] Vectored I/O (`IoVectoredBuf`) for WAL batch writes
 - [ ] Metrics / statistics (read/write amplification, cache hit rate, buffer pool utilization)
