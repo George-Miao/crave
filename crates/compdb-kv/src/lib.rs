@@ -6,8 +6,12 @@
 
 pub mod cache;
 pub mod db;
+pub mod iter;
+pub mod merge_iter;
 pub mod table_cache;
 
 pub use cache::BlockCache;
 pub use db::{Db, Error, WriteBatch};
+pub use iter::{AsyncKvIterator, SsTableIter};
+pub use merge_iter::{IterSource, MemTableIteratorAdapter, MergeIterator, VecIterator};
 pub use table_cache::TableCache;
