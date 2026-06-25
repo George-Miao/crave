@@ -1,0 +1,1 @@
+- [SSTable Implementation](compdb-io-sstable-impl.md) — Index key encoding, compio I/O patterns, bytewise vs logical ordering
