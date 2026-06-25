@@ -514,6 +514,26 @@ impl SsTableReader {
         self.file_size
     }
 
+    /// Returns a reference to the parsed index block.
+    ///
+    /// Callers (e.g., `SsTableIter` in `compdb_kv`) can create a [`BlockIter`]
+    /// over this block to enumerate data block handles in sorted key order.
+    pub fn index_block(&self) -> &Block {
+        &self.index_block
+    }
+
+    /// Read a single data block by its [`BlockHandle`].
+    ///
+    /// This is the same read-CRC-verify-decode path used by [`Self::get`], but
+    /// exposed publicly so iterators can load blocks on demand.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SsTableError`] on I/O failure or CRC / decode error.
+    pub async fn read_data_block(&self, handle: BlockHandle) -> Result<Block, SsTableError> {
+        Self::read_block_at(&self.file, handle).await
+    }
+
     /// Scan a data block for the first entry matching the lookup key's user
     /// key with a sequence number <= the lookup sequence.
     ///

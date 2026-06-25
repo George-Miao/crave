@@ -18,3 +18,5 @@ pub(crate) mod skiplist;
 pub mod memtable;
 
 pub mod bloom;
+
+pub mod cache;

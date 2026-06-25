@@ -4,6 +4,10 @@
 //! and algorithm layer ([`compdb_algo`]) into a complete database engine,
 //! exposing the public API for get, put, delete, scan, and batch operations.
 
+pub mod cache;
 pub mod db;
+pub mod table_cache;
 
+pub use cache::BlockCache;
 pub use db::{Db, Error, WriteBatch};
+pub use table_cache::TableCache;
