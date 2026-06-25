@@ -20,7 +20,7 @@ use compio::{
     fs::{File, OpenOptions},
     io::{AsyncReadAtExt, AsyncWriteAtExt},
 };
-use snafu::Snafu;
+use snafu::{ResultExt, Snafu};
 
 use crate::{
     block::{BlockBuilder, BlockError, BlockIter, block_search, decode_block},
@@ -37,10 +37,6 @@ const FOOTER_SIZE: usize = 40;
 
 /// Block trailer size: compression(1) + CRC32(4) = 5 bytes.
 const BLOCK_TRAILER_SIZE: usize = 5;
-
-// ---------------------------------------------------------------------------
-// Error type
-// ---------------------------------------------------------------------------
 
 /// Errors that can occur during SSTable operations.
 #[derive(Debug, Snafu)]
@@ -70,10 +66,6 @@ pub enum SsTableError {
         source: BlockError,
     },
 }
-
-// ---------------------------------------------------------------------------
-// BlockHandle
-// ---------------------------------------------------------------------------
 
 /// Points to a block within an SSTable file.
 ///
@@ -112,10 +104,6 @@ impl BlockHandle {
     }
 }
 
-// ---------------------------------------------------------------------------
-// SsTableMeta
-// ---------------------------------------------------------------------------
-
 /// Metadata about an SSTable file.
 #[derive(Debug, Clone)]
 pub struct SsTableMeta {
@@ -130,10 +118,6 @@ pub struct SsTableMeta {
     /// Number of entries.
     pub entry_count: u64,
 }
-
-// ---------------------------------------------------------------------------
-// SsTableWriter
-// ---------------------------------------------------------------------------
 
 /// Writes sorted key-value entries to an SSTable file.
 ///
@@ -193,7 +177,7 @@ impl SsTableWriter {
             .read(true)
             .open(path)
             .await
-            .map_err(|e| SsTableError::Io { source: e })?;
+            .context(IoSnafu)?;
 
         Ok(Self {
             file,
@@ -398,10 +382,6 @@ impl SsTableWriter {
         Ok(())
     }
 }
-
-// ---------------------------------------------------------------------------
-// SsTableReader
-// ---------------------------------------------------------------------------
 
 /// Reads key-value entries from an SSTable file.
 ///
@@ -694,10 +674,6 @@ impl SsTableReader {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Helpers
-// ---------------------------------------------------------------------------
-
 /// Construct an index key from the last key of a data block.
 ///
 /// Replaces the 8-byte trailer with all `0xFF` bytes, ensuring the index key
@@ -714,10 +690,6 @@ fn make_index_key(last_key: &[u8]) -> Vec<u8> {
     index_key.extend_from_slice(&[0xFF; 8]);
     index_key
 }
-
-// ---------------------------------------------------------------------------
-// Tests
-// ---------------------------------------------------------------------------
 
 #[cfg(test)]
 mod tests {

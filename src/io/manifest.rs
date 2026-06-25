@@ -24,10 +24,6 @@ use crate::{
     types::{InternalKey, SequenceNumber},
 };
 
-// ---------------------------------------------------------------------------
-// Constants (same as WAL record format)
-// ---------------------------------------------------------------------------
-
 /// Block size for the record format (32 KiB).
 const BLOCK_SIZE: usize = 32 * 1024;
 
@@ -36,10 +32,6 @@ const HEADER_SIZE: usize = 7;
 
 /// Default number of levels in the LSM tree.
 const DEFAULT_MAX_LEVELS: usize = 7;
-
-// ---------------------------------------------------------------------------
-// Record types (same as WAL)
-// ---------------------------------------------------------------------------
 
 /// Physical record type discriminant.
 #[repr(u8)]
@@ -64,10 +56,6 @@ impl RecordType {
     }
 }
 
-// ---------------------------------------------------------------------------
-// VersionEdit tag constants
-// ---------------------------------------------------------------------------
-
 /// Tag for a new file entry.
 const TAG_NEW_FILE: u8 = 1;
 /// Tag for a deleted file entry.
@@ -82,10 +70,6 @@ const TAG_LOG_NUMBER: u8 = 5;
 const TAG_PREV_LOG_NUMBER: u8 = 6;
 /// Tag marking this edit as a full snapshot.
 const TAG_SNAPSHOT: u8 = 7;
-
-// ---------------------------------------------------------------------------
-// Error type
-// ---------------------------------------------------------------------------
 
 /// Errors that can occur during manifest operations.
 #[derive(Debug, Snafu)]
@@ -115,10 +99,6 @@ pub enum ManifestError {
     #[snafu(display("no snapshot found in manifest"))]
     NoSnapshot,
 }
-
-// ---------------------------------------------------------------------------
-// Version
-// ---------------------------------------------------------------------------
 
 /// A point-in-time snapshot of the database's SSTable layout.
 ///
@@ -260,10 +240,6 @@ impl Version {
         }
     }
 }
-
-// ---------------------------------------------------------------------------
-// VersionEdit
-// ---------------------------------------------------------------------------
 
 /// A set of changes to apply to a [`Version`].
 ///
@@ -428,10 +404,6 @@ impl VersionEdit {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Decode helpers
-// ---------------------------------------------------------------------------
-
 /// Read a little-endian u32 from `data` at `offset`, advancing `offset`.
 fn read_u32(data: &[u8], offset: &mut usize) -> Result<u32, ManifestError> {
     if *offset + 4 > data.len() {
@@ -481,10 +453,6 @@ fn read_internal_key(
         message: format!("invalid internal key: {e}"),
     })
 }
-
-// ---------------------------------------------------------------------------
-// ManifestWriter
-// ---------------------------------------------------------------------------
 
 /// Writes version edits to a manifest file using the block-based record format.
 ///
@@ -682,10 +650,6 @@ impl ManifestWriter {
     }
 }
 
-// ---------------------------------------------------------------------------
-// ManifestReader
-// ---------------------------------------------------------------------------
-
 /// Reads a manifest file and reconstructs the current [`Version`].
 ///
 /// The reader loads the entire manifest into memory, parses all records,
@@ -733,10 +697,6 @@ impl ManifestReader {
         Ok(version)
     }
 }
-
-// ---------------------------------------------------------------------------
-// Record format helpers
-// ---------------------------------------------------------------------------
 
 /// Encode a 7-byte record header for the given type and payload fragment.
 ///
@@ -875,10 +835,6 @@ fn read_payloads(data: &[u8]) -> Result<Vec<Vec<u8>>, ManifestError> {
 
     Ok(payloads)
 }
-
-// ---------------------------------------------------------------------------
-// Tests
-// ---------------------------------------------------------------------------
 
 #[cfg(test)]
 mod tests {

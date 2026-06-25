@@ -16,10 +16,6 @@ use crate::{
     types::{InternalKey, LookupResult, SequenceNumber},
 };
 
-// ---------------------------------------------------------------------------
-// SnapshotRegistry
-// ---------------------------------------------------------------------------
-
 /// Reference-counted multiset of pinned snapshot sequences.
 ///
 /// Tracks which sequence numbers have live snapshots. The smallest live
@@ -70,10 +66,6 @@ impl SnapshotRegistry {
             .unwrap_or(fallback)
     }
 }
-
-// ---------------------------------------------------------------------------
-// Snapshot
-// ---------------------------------------------------------------------------
 
 /// A consistent point-in-time view of the database.
 ///
@@ -210,10 +202,6 @@ impl Drop for Snapshot {
         self.inner.snapshots.release(self.sequence);
     }
 }
-
-// ---------------------------------------------------------------------------
-// Tests
-// ---------------------------------------------------------------------------
 
 #[cfg(test)]
 mod tests {

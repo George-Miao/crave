@@ -30,10 +30,6 @@ use crate::{
 /// Default interval between restart points.
 const RESTART_INTERVAL: usize = 16;
 
-// ---------------------------------------------------------------------------
-// BlockError
-// ---------------------------------------------------------------------------
-
 /// Errors from block decoding operations.
 #[derive(Debug, Snafu)]
 pub enum BlockError {
@@ -60,10 +56,6 @@ pub enum BlockError {
         source: DecodeError,
     },
 }
-
-// ---------------------------------------------------------------------------
-// BlockBuilder
-// ---------------------------------------------------------------------------
 
 /// Builds an SSTable data block with prefix compression and restart points.
 ///
@@ -206,10 +198,6 @@ impl BlockBuilder {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Block decoding
-// ---------------------------------------------------------------------------
-
 /// Decode raw block bytes into a [`Block`].
 ///
 /// Extracts the restart array from the trailer and returns the decoded block.
@@ -270,10 +258,6 @@ pub fn block_search(block: &Block, target: &[u8]) -> Option<Vec<u8>> {
     let (key, value) = iter.next_entry()?;
     if key == target { Some(value) } else { None }
 }
-
-// ---------------------------------------------------------------------------
-// BlockIter
-// ---------------------------------------------------------------------------
 
 /// Iterator over entries in a block.
 ///
@@ -436,18 +420,10 @@ impl BlockIter {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Helpers
-// ---------------------------------------------------------------------------
-
 /// Compute the length of the shared prefix between two byte slices.
 fn shared_prefix_len(a: &[u8], b: &[u8]) -> usize {
     a.iter().zip(b.iter()).take_while(|(x, y)| x == y).count()
 }
-
-// ---------------------------------------------------------------------------
-// Tests
-// ---------------------------------------------------------------------------
 
 #[cfg(test)]
 mod tests {

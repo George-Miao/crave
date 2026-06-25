@@ -31,10 +31,6 @@ use std::{cell::RefCell, collections::HashMap};
 
 use crate::types::Block;
 
-// ---------------------------------------------------------------------------
-// CacheKey
-// ---------------------------------------------------------------------------
-
 /// Uniquely identifies a block within the database.
 ///
 /// Combines the SSTable file number with the block's byte offset in that file,
@@ -48,10 +44,6 @@ pub struct CacheKey {
     pub block_offset: u64,
 }
 
-// ---------------------------------------------------------------------------
-// Internal LRU node
-// ---------------------------------------------------------------------------
-
 /// A node in the doubly-linked LRU list, stored inside `Vec<Node>` by index.
 struct Node {
     key: CacheKey,
@@ -63,10 +55,6 @@ struct Node {
     /// Index of the less-recently-used neighbour (or `usize::MAX` if tail).
     next: usize,
 }
-
-// ---------------------------------------------------------------------------
-// Inner state
-// ---------------------------------------------------------------------------
 
 struct Inner {
     /// Maximum bytes of block data to cache.
@@ -242,10 +230,6 @@ impl Inner {
     }
 }
 
-// ---------------------------------------------------------------------------
-// BlockCache
-// ---------------------------------------------------------------------------
-
 /// LRU block cache for SSTable data blocks.
 ///
 /// Stores decoded, verified [`Block`] values keyed by [`CacheKey`]. Capacity is
@@ -328,10 +312,6 @@ impl BlockCache {
         self.inner.borrow().capacity
     }
 }
-
-// ---------------------------------------------------------------------------
-// Tests
-// ---------------------------------------------------------------------------
 
 #[cfg(test)]
 mod tests {

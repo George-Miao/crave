@@ -24,10 +24,6 @@ use crate::{
     types::Entry,
 };
 
-// ---------------------------------------------------------------------------
-// MemTableIteratorAdapter
-// ---------------------------------------------------------------------------
-
 /// Adapter wrapping a memtable's entries as an [`AsyncKvIterator`].
 ///
 /// Since memtable access is synchronous, this collects all entries upfront
@@ -69,10 +65,6 @@ impl AsyncKvIterator for MemTableIteratorAdapter {
         Ok(Some(entry))
     }
 }
-
-// ---------------------------------------------------------------------------
-// IterSource — enum dispatch for async iterators
-// ---------------------------------------------------------------------------
 
 /// Enum-based dispatch for different iterator types.
 ///
@@ -129,10 +121,6 @@ impl IterSource {
     }
 }
 
-// ---------------------------------------------------------------------------
-// HeapEntry
-// ---------------------------------------------------------------------------
-
 /// An entry held in the merge heap, tagged with its source index.
 struct HeapEntry {
     /// The entry from the source iterator.
@@ -168,10 +156,6 @@ impl Ord for HeapEntry {
 }
 
 use std::cmp::Reverse;
-
-// ---------------------------------------------------------------------------
-// MergeIterator
-// ---------------------------------------------------------------------------
 
 /// Merges multiple sorted [`IterSource`]s into a single sorted stream.
 ///
@@ -255,10 +239,6 @@ impl MergeIterator {
         Ok(Some(heap_entry.entry))
     }
 }
-
-// ---------------------------------------------------------------------------
-// Tests
-// ---------------------------------------------------------------------------
 
 #[cfg(test)]
 mod tests {

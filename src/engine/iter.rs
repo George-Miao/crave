@@ -29,10 +29,6 @@ use crate::{
     types::{Entry, InternalKey},
 };
 
-// ---------------------------------------------------------------------------
-// AsyncKvIterator
-// ---------------------------------------------------------------------------
-
 /// Trait for async key-value iteration over sorted [`Entry`] streams.
 ///
 /// All compaction and scan sources (SSTable, memtable adapter, merge) implement
@@ -56,10 +52,6 @@ pub trait AsyncKvIterator {
     async fn next(&mut self) -> Result<Option<Entry>, SsTableError>;
 }
 
-// ---------------------------------------------------------------------------
-// SsTableIter state machine
-// ---------------------------------------------------------------------------
-
 /// State for the SSTable iterator's position within the file.
 enum IterState {
     /// Iterator hasn't started yet; index block at index-block cursor position.
@@ -69,10 +61,6 @@ enum IterState {
     /// All data blocks have been exhausted.
     Done,
 }
-
-// ---------------------------------------------------------------------------
-// SsTableIter
-// ---------------------------------------------------------------------------
 
 /// An async iterator over all key-value entries in a single SSTable file.
 ///
@@ -171,10 +159,6 @@ impl AsyncKvIterator for SsTableIter {
         }
     }
 }
-
-// ---------------------------------------------------------------------------
-// Tests
-// ---------------------------------------------------------------------------
 
 #[cfg(test)]
 mod tests {

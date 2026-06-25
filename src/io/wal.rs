@@ -62,10 +62,6 @@ impl RecordType {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Error type
-// ---------------------------------------------------------------------------
-
 /// Errors that can occur during WAL operations.
 #[derive(Debug, Snafu)]
 pub enum WalError {
@@ -97,10 +93,6 @@ pub enum WalError {
     },
 }
 
-// ---------------------------------------------------------------------------
-// WalEntry
-// ---------------------------------------------------------------------------
-
 /// An entry to be written to the WAL.
 ///
 /// This is a simplified representation that decouples the WAL from
@@ -115,10 +107,6 @@ pub struct WalEntry {
     /// The value (empty for deletes).
     pub value: Vec<u8>,
 }
-
-// ---------------------------------------------------------------------------
-// WalWriter
-// ---------------------------------------------------------------------------
 
 /// Writes entries to a WAL file using the block-based record format.
 ///
@@ -263,10 +251,6 @@ impl WalWriter {
         Ok(())
     }
 }
-
-// ---------------------------------------------------------------------------
-// WalReader
-// ---------------------------------------------------------------------------
 
 /// Reads and reconstructs entries from an existing WAL file.
 ///
@@ -432,10 +416,6 @@ impl WalReader {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Encoding helpers
-// ---------------------------------------------------------------------------
-
 /// Encode a batch of entries into the WAL payload format.
 fn encode_batch_payload(seq: SequenceNumber, entries: &[WalEntry]) -> Vec<u8> {
     // Pre-calculate size for efficiency.
@@ -572,10 +552,6 @@ fn encode_record_header(record_type: RecordType, payload: &[u8]) -> [u8; HEADER_
     header[6] = type_byte;
     header
 }
-
-// ---------------------------------------------------------------------------
-// Tests
-// ---------------------------------------------------------------------------
 
 #[cfg(test)]
 mod tests {

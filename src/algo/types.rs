@@ -9,10 +9,6 @@ use bytes::Bytes;
 
 use crate::error::DecodeError;
 
-// ---------------------------------------------------------------------------
-// SequenceNumber
-// ---------------------------------------------------------------------------
-
 /// Sequence number for MVCC ordering.
 ///
 /// Monotonically increasing, assigned on each write. Uses `NonZero<u64>` for
@@ -56,10 +52,6 @@ impl fmt::Display for SequenceNumber {
     }
 }
 
-// ---------------------------------------------------------------------------
-// ValueType
-// ---------------------------------------------------------------------------
-
 /// Distinguishes puts from deletes in the log/SSTable.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 #[repr(u8)]
@@ -91,10 +83,6 @@ impl TryFrom<u8> for ValueType {
         }
     }
 }
-
-// ---------------------------------------------------------------------------
-// InternalKey
-// ---------------------------------------------------------------------------
 
 /// Internal key used throughout the engine.
 ///
@@ -216,10 +204,6 @@ impl InternalKey {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Entry
-// ---------------------------------------------------------------------------
-
 /// A complete key-value entry as stored internally.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Entry {
@@ -228,10 +212,6 @@ pub struct Entry {
     /// The value bytes. Empty for delete tombstones.
     pub value: Vec<u8>,
 }
-
-// ---------------------------------------------------------------------------
-// LookupResult
-// ---------------------------------------------------------------------------
 
 /// Result of a point-lookup operation.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -244,10 +224,6 @@ pub enum LookupResult {
     NotFound,
 }
 
-// ---------------------------------------------------------------------------
-// CompressionType
-// ---------------------------------------------------------------------------
-
 /// Compression algorithm for SSTable blocks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum CompressionType {
@@ -255,10 +231,6 @@ pub enum CompressionType {
     #[default]
     None,
 }
-
-// ---------------------------------------------------------------------------
-// Options
-// ---------------------------------------------------------------------------
 
 /// Database configuration.
 #[derive(Debug, Clone, PartialEq)]
@@ -314,10 +286,6 @@ impl Default for Options {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Block
-// ---------------------------------------------------------------------------
-
 /// A decoded SSTable data block.
 ///
 /// Contains the raw block bytes (after decompression and CRC verification) plus
@@ -332,10 +300,6 @@ pub struct Block {
     /// Pre-parsed restart point offsets, extracted from the trailer.
     pub restarts: Vec<u32>,
 }
-
-// ---------------------------------------------------------------------------
-// Tests
-// ---------------------------------------------------------------------------
 
 #[cfg(test)]
 mod tests {

@@ -24,10 +24,6 @@ use super::protocol::{
     Status, capability,
 };
 
-// ---------------------------------------------------------------------------
-// WireFrame
-// ---------------------------------------------------------------------------
-
 /// A complete wire frame (header + raw body bytes).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WireFrame {
@@ -36,10 +32,6 @@ pub struct WireFrame {
     /// The raw body bytes (may be empty).
     pub body: Vec<u8>,
 }
-
-// ---------------------------------------------------------------------------
-// Error type
-// ---------------------------------------------------------------------------
 
 /// Errors produced by the CraveDB TCP server.
 #[derive(Debug, Snafu)]
@@ -89,10 +81,6 @@ impl From<deku::DekuError> for ServerError {
     }
 }
 
-// ---------------------------------------------------------------------------
-// CraveFramer
-// ---------------------------------------------------------------------------
-
 /// Frame boundary detector for CraveDB's wire protocol.
 ///
 /// Reads the 16-byte header to extract `body_length`, then waits until
@@ -132,10 +120,6 @@ impl<B: IoBufMut> Framer<B> for CraveFramer {
     }
 }
 
-// ---------------------------------------------------------------------------
-// CraveCodec
-// ---------------------------------------------------------------------------
-
 /// Codec for encoding/decoding CraveDB wire frames.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct CraveCodec;
@@ -166,10 +150,6 @@ impl<B: IoBuf> Decoder<WireFrame, B> for CraveCodec {
         Ok(WireFrame { header, body })
     }
 }
-
-// ---------------------------------------------------------------------------
-// Server
-// ---------------------------------------------------------------------------
 
 /// Configuration for the CraveDB TCP server.
 #[derive(Debug, Clone)]
@@ -221,10 +201,6 @@ impl Server {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Connection handler
-// ---------------------------------------------------------------------------
-
 /// Handles a single client connection by reading frames, dispatching them,
 /// and writing responses.
 async fn handle_connection(db: crate::Db, stream: TcpStream) -> Result<(), ServerError> {
@@ -246,10 +222,6 @@ async fn handle_connection(db: crate::Db, stream: TcpStream) -> Result<(), Serve
 
     Ok(())
 }
-
-// ---------------------------------------------------------------------------
-// Dispatch
-// ---------------------------------------------------------------------------
 
 /// Dispatches a request frame to the appropriate handler.
 async fn dispatch(db: &crate::Db, frame: WireFrame) -> WireFrame {
@@ -363,10 +335,6 @@ async fn dispatch_delete(db: &crate::Db, frame: &WireFrame) -> (Status, Vec<u8>)
         Err(e) => (Status::ServerError, e.to_string().into_bytes()),
     }
 }
-
-// ---------------------------------------------------------------------------
-// Tests
-// ---------------------------------------------------------------------------
 
 #[cfg(test)]
 mod tests {

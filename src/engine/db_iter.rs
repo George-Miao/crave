@@ -15,10 +15,6 @@ use crate::{
     types::{Entry, SequenceNumber, ValueType},
 };
 
-// ---------------------------------------------------------------------------
-// DbIterator
-// ---------------------------------------------------------------------------
-
 /// An iterator over database entries that deduplicates user keys.
 ///
 /// Yields only the newest version of each user key visible at the iterator's
@@ -198,10 +194,6 @@ impl DbIterator {
         self.current.is_some()
     }
 }
-
-// ---------------------------------------------------------------------------
-// Tests
-// ---------------------------------------------------------------------------
 
 #[cfg(test)]
 mod tests {

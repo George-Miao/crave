@@ -25,10 +25,6 @@ use crate::{db::Error, sstable::SsTableReader};
 // Sentinel value for "no link" in the doubly-linked list.
 const NONE: usize = usize::MAX;
 
-// ---------------------------------------------------------------------------
-// Internal LRU node
-// ---------------------------------------------------------------------------
-
 /// A node in the doubly-linked LRU list.
 struct CacheNode {
     file_number: u64,
@@ -38,10 +34,6 @@ struct CacheNode {
     /// Index of the less-recently-used neighbour (or `NONE` if tail).
     next: usize,
 }
-
-// ---------------------------------------------------------------------------
-// Inner state
-// ---------------------------------------------------------------------------
 
 struct Inner {
     /// Maximum number of open file handles to cache.
@@ -173,10 +165,6 @@ impl Inner {
     }
 }
 
-// ---------------------------------------------------------------------------
-// TableCache
-// ---------------------------------------------------------------------------
-
 /// An LRU cache of open SSTable readers, bounded by file count.
 ///
 /// Limits file descriptor usage by evicting least-recently-used readers when
@@ -284,10 +272,6 @@ impl TableCache {
         self.len() == 0
     }
 }
-
-// ---------------------------------------------------------------------------
-// Tests
-// ---------------------------------------------------------------------------
 
 #[cfg(test)]
 mod tests {
