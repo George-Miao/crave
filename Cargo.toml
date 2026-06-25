@@ -1,22 +1,17 @@
-[workspace]
-members  = ["crates/*"]
-resolver = "3"
+[package]
+name        = "crave"
+description = "Crave: an LSM-tree key-value database built on compio"
+version     = "0.1.0"
+edition     = "2024"
 
-[workspace.package]
-version = "0.1.0"
-edition = "2024"
-
-[workspace.dependencies]
-compdb-io   = { path = "crates/compdb-io" }
-compdb-algo = { path = "crates/compdb-algo" }
-compdb-kv   = { path = "crates/compdb-kv" }
-compio      = { version = "0.19", features = ["runtime", "macros", "io", "fs", "signal", "dispatcher", "time"] }
-snafu       = "0.8"
+[dependencies]
 bytes       = "1"
 crc32fast   = "1"
+snafu       = "0.8"
+compio      = { version = "0.19", features = ["runtime", "macros", "io", "fs", "signal", "dispatcher", "time"] }
 xxhash-rust = { version = "0.8", features = ["xxh3"] }
 
-[workspace.lints.clippy]
+[lints.clippy]
 undocumented_unsafe_blocks = "warn"
 cast_possible_truncation   = "deny"
 cast_possible_wrap         = "deny"
@@ -25,9 +20,13 @@ module_inception           = "allow"
 enum_variant_names         = "allow"
 unwrap_used                = "deny"
 
-[workspace.lints.rust]
+[lints.rust]
 missing_debug_implementations = "warn"
 
-[workspace.lints.rustdoc]
+[lints.rustdoc]
 private_intra_doc_links = "allow"
 broken_intra_doc_links  = "deny"
+
+[[test]]
+name = "integration"
+path = "tests/integration.rs"

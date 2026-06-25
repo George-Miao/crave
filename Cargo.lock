@@ -52,37 +52,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "613afe47fcd5fac7ccf1db93babcb082c5994d996f20b8b159f2ad1658eb5724"
 
 [[package]]
-name = "compdb-algo"
-version = "0.1.0"
-dependencies = [
- "bytes",
- "snafu",
- "xxhash-rust",
-]
-
-[[package]]
-name = "compdb-io"
-version = "0.1.0"
-dependencies = [
- "bytes",
- "compdb-algo",
- "compio",
- "crc32fast",
- "snafu",
-]
-
-[[package]]
-name = "compdb-kv"
-version = "0.1.0"
-dependencies = [
- "bytes",
- "compdb-algo",
- "compdb-io",
- "compio",
- "snafu",
-]
-
-[[package]]
 name = "compio"
 version = "0.19.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -280,6 +249,17 @@ dependencies = [
  "libc",
  "num_cpus",
  "winapi",
+]
+
+[[package]]
+name = "crave"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "compio",
+ "crc32fast",
+ "snafu",
+ "xxhash-rust",
 ]
 
 [[package]]

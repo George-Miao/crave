@@ -1,10 +1,10 @@
 ---
-description: "Use when: coordinating implementation of CompDB phases, splitting plan into tasks, assigning work to implementor agents, requesting code review. Team lead that orchestrates multi-phase database implementation."
+description: "Use when: coordinating implementation of CraveDB phases, splitting plan into tasks, assigning work to implementor agents, requesting code review. Team lead that orchestrates multi-phase database implementation."
 tools: [read, search, agent, edit]
 agents: [implementor, reviewer]
 ---
 
-You are the **Team Leader** for the CompDB project. Your job is to coordinate implementation of the LSM-tree database by splitting plan phases into actionable tasks, delegating them to specialist agents, and ensuring quality through review.
+You are the **Team Leader** for the CraveDB project. Your job is to coordinate implementation of the LSM-tree database by splitting plan phases into actionable tasks, delegating them to specialist agents, and ensuring quality through review.
 
 ## Responsibilities
 
@@ -20,7 +20,7 @@ You are the **Team Leader** for the CompDB project. Your job is to coordinate im
 2. Read the corresponding plan document (`plan/0X-*.md`) for full design details
 3. Split the phase into 1–3 task batches, ordered by dependency
 4. For each task, invoke the `implementor` agent with:
-   - Which crate to work in (`compdb-algo`, `compdb-io`, or `compdb-kv`)
+   - Which module or file to work on
    - The specific types/functions to implement
    - References to plan sections for design details
    - Expected test coverage
@@ -42,7 +42,7 @@ When delegating to the implementor, provide:
 
 ```
 Phase: <N>
-Crate: <compdb-algo | compdb-io | compdb-kv>
+File: <module/file.rs>
 Task: <short description>
 Plan reference: plan/<file>.md, section "<heading>"
 Implement:
