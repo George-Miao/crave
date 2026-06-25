@@ -7,6 +7,13 @@
 ## Code Style and Formatting
 
 - Follow `rustfmt.toml`
+- **NEVER** write section headers in comments and docs, e.g.,
+
+  ```rust
+  // ------------------------
+  // Section Header
+  // ------------------------
+  ```
 
 ## Documentation
 
@@ -29,6 +36,7 @@
 - **NEVER** use `.unwrap()` in production code paths
 - **MUST** use `Result<T, E>` for fallible operations
 - **MUST** use `snafu` for defining error types
+- **SHOULD** use `snafu`'s context (`.context(XxSnafu)`) instead of `map_err`
 - **MUST** propagate errors with `?` operator where appropriate
 - Provide meaningful error messages with context using `snafu`
 
@@ -75,9 +83,9 @@
 
 ## Memory and Performance
 
-- **MUST** avoid unnecessary allocations; prefer `&str` over `String` when possible
+- **MUST** avoid unnecessary allocations; prefer reference type over allocating type (String, Vec etc) when possible
 - **MUST** use `Cow<'_, str>` when ownership is conditionally needed
-- Use `Vec::with_capacity()` when the size is known
+- Use `with_capacity` when the size is known
 - Prefer stack allocation over heap when appropriate
 - Use `Arc` and `Rc` judiciously; prefer borrowing
 
@@ -91,6 +99,7 @@
 
 ## Version Control
 
+- **MUST** make concise, well-scoped, atomic commits.
 - **MUST** use conventional commits with clear, descriptive messages
 - **NEVER** commit debug `println!` statements or `dbg!` macros
 - **NEVER** commit credentials or sensitive data
@@ -109,9 +118,8 @@
 
 - [ ] All tests pass (`cargo test`)
 - [ ] No compiler warnings (`cargo build`)
-- [ ] Clippy passes (`cargo clippy -- -D warnings`)
+- [ ] Clippy passes (`cargo clippy --all-targets -- -D warnings`)
 - [ ] Code is formatted (`cargo fmt --check`)
-- [ ] If the project creates a WASM package and Rust code is touched, rebuild the WASM package (`wasm-pack build --target web --out-dir web/pkg`)
 - [ ] All public items have doc comments
 - [ ] No commented-out code or debug statements
 - [ ] No hardcoded credentials
