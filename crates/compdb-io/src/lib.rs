@@ -5,4 +5,5 @@
 //! - SSTable file reader and writer
 //! - Manifest file persistence
 
+pub mod block;
 pub mod wal;

@@ -16,3 +16,5 @@ pub mod varint;
 pub(crate) mod skiplist;
 
 pub mod memtable;
+
+pub mod bloom;

@@ -26,11 +26,11 @@
 
 **Goal**: Durable write logging.
 
-- [ ] Implement record format (block-based writer/reader)
-- [ ] Implement unified payload format: `seq(8) + count(4) + entries` (single write = batch of 1)
-- [ ] Implement `WalWriter` with `append(&mut self, seq, entries)` and sync (using compio file I/O)
-- [ ] Implement `WalReader` for recovery (reconstruct `InternalKey` per entry using `seq + i`)
-- [ ] Unit tests: write/read roundtrip, multi-block records, CRC verification
+- [x] Implement record format (block-based writer/reader)
+- [x] Implement unified payload format: `seq(8) + count(4) + entries` (single write = batch of 1)
+- [x] Implement `WalWriter` with `append(&mut self, seq, entries)` and sync (using compio file I/O)
+- [x] Implement `WalReader` for recovery (reconstruct `InternalKey` per entry using `seq + i`)
+- [x] Unit tests: write/read roundtrip, multi-block records, CRC verification
 - [ ] Integration test: write entries, "crash" (drop), recover from WAL
 
 ## Phase 4: SSTable
