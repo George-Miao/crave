@@ -4,12 +4,18 @@ description = "Crave: an LSM-tree key-value database built on compio"
 version     = "0.1.0"
 edition     = "2024"
 
+[features]
+remote = ["deku", "clap", "compio/net", "futures-util"]
+
 [dependencies]
-bytes       = "1"
-crc32fast   = "1"
-snafu       = "0.8"
-compio      = { version = "0.19", features = ["runtime", "macros", "io", "fs", "signal", "dispatcher", "time"] }
-xxhash-rust = { version = "0.8", features = ["xxh3"] }
+bytes        = "1"
+crc32fast    = "1"
+snafu        = "0.8"
+compio       = { version = "0.19", features = ["runtime", "macros", "io", "fs", "signal", "dispatcher", "time"] }
+xxhash-rust  = { version = "0.8", features = ["xxh3"] }
+deku         = { version = "0.18", optional = true, default-features = false, features = ["alloc"] }
+clap         = { version = "4", features = ["derive"], optional = true }
+futures-util = { version = "0.3", optional = true }
 
 [lints.clippy]
 undocumented_unsafe_blocks = "warn"
@@ -26,6 +32,11 @@ missing_debug_implementations = "warn"
 [lints.rustdoc]
 private_intra_doc_links = "allow"
 broken_intra_doc_links  = "deny"
+
+[[bin]]
+name              = "crave"
+path              = "src/main.rs"
+required-features = ["remote"]
 
 [[test]]
 name = "integration"
