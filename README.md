@@ -57,9 +57,6 @@ cargo build
 
 # With standalone server binary
 cargo build --features remote
-
-# Run tests
-cargo test
 ```
 
 ## Architecture

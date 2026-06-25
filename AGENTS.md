@@ -60,7 +60,7 @@
 ## Testing
 
 - **MUST** write unit tests for all new functions and types
-- **MUST** use the built-in `#[test]` attribute and `cargo test`
+- **MUST** use the built-in `#[test]` attribute and `cargo nextest`
 - Follow the Arrange-Act-Assert pattern
 - Do not commit commented-out tests
 - Use `#[cfg(test)]` modules for test code
@@ -110,13 +110,13 @@
 - **MUST** use `clippy` for linting and follow its suggestions
 - **MUST** ensure code compiles with no warnings (use `-D warnings` flag in CI, not `#![deny(warnings)]` in source)
 - Use `cargo` for building, testing, and dependency management
-- Use `cargo test` for running tests
+- Use `cargo nextest` for running tests
 - Use `cargo doc` for generating documentation
 - **NEVER** uses the `Explore` tool for `Cargo.lock`: it is large and irrelevant. Read `Cargo.lock` **ONLY** if it's extremely relevant.
 
 ## Before Committing
 
-- [ ] All tests pass (`cargo test`)
+- [ ] All tests pass (`cargo nextest`)
 - [ ] No compiler warnings (`cargo build`)
 - [ ] Clippy passes (`cargo clippy --all-targets -- -D warnings`)
 - [ ] Code is formatted (`cargo fmt --check`)
