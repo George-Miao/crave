@@ -33,3 +33,10 @@
 | `clap` | 4 | CLI argument parsing with derive macros. Feature: `derive`. | `cli` |
 | `futures-util` | 0.3 | `Stream`/`Sink` traits and combinators for the `Framed` API and signal-select in main. | `remote`, `main` |
 | `compio` (addl. features) | 0.19 | `net` for `TcpListener`/`TcpStream`. Enabled under the `remote` feature gate. | `remote` |
+
+## QUIC Transport (feature = "quic")
+
+| Crate | Version | Purpose | Modules |
+| - | - | - | - |
+| `compio-quic` | 0.8 | QUIC endpoint, connection, and bidirectional stream types built on compio's runtime + `quinn-proto` state machine. Feature: `ring` (default, for rustls ring crypto backend). | `remote` |
+| `rustls-pemfile` | 2 | Parse PEM-encoded TLS certificates and private keys from disk for QUIC server configuration. | `remote` |

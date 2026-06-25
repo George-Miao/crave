@@ -40,7 +40,7 @@
 - [x] Implement `BlockBuilder` (prefix compression, restart points)
 - [x] Implement `Block` reader (binary search with restart points, `Block { data: Bytes, restarts: Vec<u32> }`)
 - [x] Implement `SsTableWriter` (data blocks, index block, 40-byte footer) using `AsyncWriteAt` + `BufWriter`
-- [x] Implement `SsTableReader` with `get(&self, key) -> Result<LookupResult>`
+- [ ] Implement `SsTableReader` with `get(&self, key) -> Result<LookupResult>`
   - `AsyncReadManagedAt` (buffer pool) for io_uring — zero-allocation block reads
   - `AsyncReadAt` fallback for non-io_uring platforms (compio handles transparently)
 - [x] Implement bloom filter (builder with `Vec<u64>` hashes, reader — operates on **user keys** only)
@@ -101,10 +101,10 @@
 - [x] Implement compaction executor: takes owned `CompactionTask` + `Range<u64>` file numbers, returns `CompactionResult`
 - [x] Implement version/tombstone dropping (drop old version iff `seq < smallest_snapshot`; drop tombstone iff also `is_bottom_level`)
 - [x] Capture `smallest_snapshot` + `is_bottom_level` on the main thread when building the task
-- [ ] Use `Dispatcher` to run compaction on worker threads (separate compio runtimes, `'static` closures)
-- [ ] Pre-allocate file-number range on main thread, move by value into dispatch closure
-- [ ] Use `AsyncReadMultiAt` for streaming sequential block reads during compaction
-- [ ] Use `CancelToken` for graceful compaction cancellation on shutdown
+- [x] Use `Dispatcher` to run compaction on worker threads (separate compio runtimes, `'static` closures)
+- [x] Pre-allocate file-number range on main thread, move by value into dispatch closure
+- [x] Use `AsyncReadMultiAt` for streaming sequential block reads during compaction
+- [x] Use `CancelToken` for graceful compaction cancellation on shutdown
 - [x] Integrate compaction into DB engine (trigger after flush, periodic check)
 - [x] Update manifest after compaction; apply `VersionEdit` on main thread
 - [x] File reference counting via `Rc<Version>` — delete obsolete files only when refcount drops
@@ -161,7 +161,61 @@ All code in this phase is gated behind `#[cfg(feature = "remote")]`.
 - [x] Parse CLI, open `Db`, start `Server`, register signal handler (`compio::signal`) for graceful shutdown
 - [x] On SIGINT/SIGTERM: stop accepting, `Db::close()`, exit
 
-## Phase 11: Polish & Optimization
+## Phase 11: QUIC Transport (feature = "quic")
+
+**Goal**: Add QUIC as an alternative transport alongside TCP, providing 0-RTT connections, stream multiplexing, and built-in TLS 1.3.
+
+All code in this phase is gated behind `#[cfg(feature = "quic")]`. Design reference: [15-quic-transport.md](15-quic-transport.md).
+
+### Dependencies & Feature Gate (`Cargo.toml`)
+
+- [ ] Add `compio-quic` (0.8, features: `ring`) to `[dependencies]` under `optional = true`
+- [ ] Add `rustls-pemfile` (2) to `[dependencies]` under `optional = true`
+- [ ] Define `quic` feature in `Cargo.toml`: enables `remote`, `compio-quic`, `rustls-pemfile`
+
+### Transport Abstraction (`src/remote/transport.rs`)
+
+- [ ] Define `QuicBiStream` struct wrapping `compio_quic::SendStream` + `compio_quic::RecvStream`
+- [ ] Implement compio `AsyncRead` and `AsyncWrite` for `QuicBiStream`
+- [ ] Define `Transport` enum: `Tcp(TcpStream)`, `Quic(QuicBiStream)`
+- [ ] Implement `AsyncRead` and `AsyncWrite` delegation on `Transport`
+- [ ] Unit tests: verify `Transport::Tcp` passes through correctly
+
+### QUIC Endpoint (`src/remote/quic.rs`)
+
+- [ ] Define `QuicConfig` struct: `bind_addr`, `cert_path`, `key_path`, `max_streams`, `idle_timeout_ms`
+- [ ] Implement `load_certs(path: &Path) -> Result<Vec<CertificateDer>>` using `rustls-pemfile`
+- [ ] Implement `load_private_key(path: &Path) -> Result<PrivateKeyDer>` using `rustls-pemfile`
+- [ ] Implement `build_server_config(config: &QuicConfig) -> Result<quinn_proto::ServerConfig>`
+- [ ] Implement `run_quic(endpoint: Endpoint, db: Db) -> Result<()>` accept loop
+- [ ] Implement `handle_quic_connection(db: Db, conn: Connection)` — accept bidirectional streams in a loop
+- [ ] Detect stream-per-request vs shared-stream mode per stream
+- [ ] Graceful shutdown: close endpoint on signal, drain in-flight streams
+- [ ] Unit tests: `build_server_config` with valid/invalid PEM files
+- [ ] Unit tests: `load_certs` and `load_private_key` error paths
+
+### Server Integration (`src/remote/server.rs`)
+
+- [ ] Refactor `handle_connection` to accept `Transport` instead of `TcpStream`
+- [ ] Add `quic_config: Option<QuicConfig>` field to `ServerConfig`
+- [ ] Extend `Server::run` to spawn both TCP and QUIC accept loops when `quic_config` is `Some`
+- [ ] Add `ServerError::Tls` and `ServerError::Quic` error variants
+- [ ] Validate `--tls-cert` and `--tls-key` are provided when `--quic` is set (fail at startup with clear message)
+
+### CLI & Main Integration (`src/cli.rs`, `src/main.rs`)
+
+- [ ] Wire `ServeArgs::quic` / `tls_cert` / `tls_key` into `QuicConfig` construction
+- [ ] Add compile-time check: if `--quic` is passed but `quic` feature is not enabled, print error and exit
+- [ ] Integration test: start server with `--quic`, connect QUIC client, exercise Get/Put/Delete
+
+### End-to-End Testing
+
+- [ ] Integration test: QUIC stream-per-request mode (one request per stream, half-close)
+- [ ] Integration test: QUIC shared-stream mode (multiple requests on one stream, pipelined)
+- [ ] Integration test: concurrent TCP + QUIC on same server instance
+- [ ] Integration test: reject connection with invalid/expired TLS certificate
+
+## Phase 12: Polish & Optimization
 
 **Goal**: Production readiness.
 
