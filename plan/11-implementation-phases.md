@@ -82,13 +82,13 @@
 
 **Goal**: Efficient read caching and bounded open-file count.
 
-- [ ] Implement LRU block cache (`get(&self) -> Option<Block>`, `insert(&self)` — owned returns, RefCell-safe)
-- [ ] Implement `TableCache` (bounded LRU of `Rc<SsTableReader>`, keyed by file number)
-- [ ] Add `max_open_files` to `Options`; route the read path through `TableCache::get_reader`
-- [ ] `TableCache::get_reader` releases RefCell borrow before awaiting file open on miss
+- [x] Implement LRU block cache (`get(&self) -> Option<Block>`, `insert(&self)` — owned returns, RefCell-safe)
+- [x] Implement `TableCache` (bounded LRU of `Rc<SsTableReader>`, keyed by file number)
+- [x] Add `max_open_files` to `Options`; route the read path through `TableCache::get_reader`
+- [x] `TableCache::get_reader` releases RefCell borrow before awaiting file open on miss
 - [ ] On file deletion, evict from both `TableCache` and `BlockCache`
 - [ ] Integrate caches into SSTable read path
-- [ ] Unit tests: cache hit/miss/eviction (both caches)
+- [x] Unit tests: cache hit/miss/eviction (both caches)
 - [ ] Test: open more SSTables than `max_open_files`, verify no fd exhaustion
 - [ ] Benchmark: read performance with/without cache
 
@@ -96,7 +96,7 @@
 
 **Goal**: Background compaction to maintain performance.
 
-- [ ] Implement `AsyncKvIterator` trait and `MergeIterator` (binary heap, async next)
+- [x] Implement `AsyncKvIterator` trait and `MergeIterator` (binary heap, async next)
 - [ ] Implement compaction scheduler (pick files/levels)
 - [ ] Implement compaction executor: takes owned `CompactionTask` + `Range<u64>` file numbers, returns `CompactionResult`
 - [ ] Implement version/tombstone dropping (drop old version iff `seq < smallest_snapshot`; drop tombstone iff also `is_bottom_level`)
@@ -115,7 +115,7 @@
 
 **Goal**: Range scans and consistent reads.
 
-- [ ] Implement `DbIterator` (merge iterator over memtable + SSTables via `AsyncKvIterator`)
+- [x] Implement `DbIterator` (merge iterator over memtable + SSTables via `AsyncKvIterator`)
 - [ ] Implement `Snapshot { sequence, version: Rc<Version>, inner: Rc<DbInner> }`
 - [ ] Implement `Db::iter` and `Db::range`
 - [ ] Ensure snapshots prevent premature tombstone/value deletion in compaction
