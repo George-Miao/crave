@@ -17,15 +17,21 @@
 //! rules implemented in [`CompactionFilter`]. Entries visible to any live
 //! snapshot are always preserved.
 
-use std::path::Path;
+use std::{
+    path::{Path, PathBuf},
+    rc::Rc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 
 use crate::{
     db::Error,
     iter::SsTableIter,
     manifest::Version,
     merge_iter::{IterSource, MergeIterator},
-    sstable::{SsTableMeta, SsTableWriter},
-    table_cache::TableCache,
+    sstable::{SsTableMeta, SsTableReader, SsTableWriter},
     types::{Entry, Options, SequenceNumber, ValueType},
 };
 
@@ -292,43 +298,52 @@ impl CompactionFilter {
 }
 
 // ---------------------------------------------------------------------------
-// execute_compaction
+// execute_compaction_standalone (worker-thread variant)
 // ---------------------------------------------------------------------------
 
-/// Execute a compaction task: merge inputs, drop versions/tombstones, write
-/// output SSTables.
+/// Execute compaction on a worker thread without a shared `TableCache`.
 ///
-/// Opens iterators over all input files via `table_cache`, merge-sorts them,
-/// applies the compaction filter, and writes output SSTables (splitting at
-/// [`MAX_OUTPUT_FILE_SIZE`]).
+/// Opens input SSTable files directly from paths (each worker thread has its
+/// own compio runtime), merge-sorts entries, applies the compaction filter, and
+/// writes output SSTables. Checks `cancelled` periodically (after each output
+/// SSTable is finished) and returns early if set.
 ///
 /// # Parameters
 ///
 /// - `task`: The compaction task describing inputs and parameters.
-/// - `table_cache`: Cache for opening SSTable readers.
-/// - `db_path`: Database directory for writing new SSTable files.
+/// - `db_path`: Database directory for reading input and writing output files.
 /// - `options`: Database options (for SSTable writer configuration).
 /// - `file_number_start`: First file number to assign to output files.
+/// - `cancelled`: Shared cancellation flag; checked after each output file.
 ///
 /// # Errors
 ///
-/// Returns [`Error`] on I/O failure during reads or writes.
-pub async fn execute_compaction(
-    task: &CompactionTask,
-    table_cache: &TableCache,
-    db_path: &Path,
-    options: &Options,
+/// Returns [`Error`] on I/O failure during reads or writes, or if cancelled
+/// mid-compaction (in which case partially written files are left for cleanup).
+pub async fn execute_compaction_standalone(
+    task: CompactionTask,
+    db_path: PathBuf,
+    options: Options,
     file_number_start: u64,
+    cancelled: Arc<AtomicBool>,
 ) -> Result<CompactionResult, Error> {
-    // 1. Build iterators for all input files.
+    // 1. Open iterators for all input files directly from disk.
+    //
+    // TODO: Use `AsyncReadMultiAt` for streaming sequential block reads during
+    // compaction. This would issue a single SQE per file and receive a stream
+    // of buffers as data becomes available, reducing syscall overhead for the
+    // sequential read pattern in compaction. Currently each block read is a
+    // separate `read_at` call.
     let mut sources = Vec::new();
 
     for meta in &task.source_files {
-        let reader = table_cache.get_reader(meta.file_number).await?;
+        let path = sst_path(&db_path, meta.file_number);
+        let reader = Rc::new(SsTableReader::open(&path).await?);
         sources.push(IterSource::SsTable(SsTableIter::new(reader)));
     }
     for meta in &task.target_files {
-        let reader = table_cache.get_reader(meta.file_number).await?;
+        let path = sst_path(&db_path, meta.file_number);
+        let reader = Rc::new(SsTableReader::open(&path).await?);
         sources.push(IterSource::SsTable(SsTableIter::new(reader)));
     }
 
@@ -340,18 +355,25 @@ pub async fn execute_compaction(
     let mut new_files: Vec<SsTableMeta> = Vec::new();
     let mut current_file_number = file_number_start;
     let mut writer: Option<SsTableWriter> = None;
+    let mut was_cancelled = false;
 
     while let Some(entry) = merge_iter.next().await.map_err(|e| Error::Corruption {
         message: format!("compaction merge iterator error: {e}"),
     })? {
+        // Check cancellation before processing more entries.
+        if cancelled.load(Ordering::Relaxed) {
+            was_cancelled = true;
+            break;
+        }
+
         if !filter.should_keep(&entry) {
             continue;
         }
 
         // Ensure we have an open writer.
         if writer.is_none() {
-            let path = sst_path(db_path, current_file_number);
-            let w = SsTableWriter::create(&path, options).await?;
+            let path = sst_path(&db_path, current_file_number);
+            let w = SsTableWriter::create(&path, &options).await?;
             writer = Some(w);
         }
 
@@ -364,7 +386,29 @@ pub async fn execute_compaction(
             let meta = finished_writer.finish(current_file_number).await?;
             new_files.push(meta);
             current_file_number += 1;
+
+            // Check cancellation after finishing each output file.
+            if cancelled.load(Ordering::Relaxed) {
+                was_cancelled = true;
+                break;
+            }
         }
+    }
+
+    // On cancellation, clean up any partial output files and return a no-op
+    // result so the caller does not delete input files without replacements.
+    if was_cancelled {
+        // Drop the in-progress writer (discards incomplete file).
+        drop(writer);
+        // Remove any fully-written output files.
+        for meta in &new_files {
+            let path = sst_path(&db_path, meta.file_number);
+            let _ = std::fs::remove_file(&path);
+        }
+        return Ok(CompactionResult {
+            new_files: Vec::new(),
+            deleted_files: Vec::new(),
+        });
     }
 
     // Finish the last writer if it has data.
@@ -636,5 +680,160 @@ mod tests {
         assert!(is_bottom(&version, 1));
         // L0 is not bottom because L1 has data.
         assert!(!is_bottom(&version, 0));
+    }
+
+    // -----------------------------------------------------------------------
+    // execute_compaction_standalone tests
+    // -----------------------------------------------------------------------
+
+    fn test_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "cravedb_compact_test_{}_{}",
+            std::process::id(),
+            name
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create test dir");
+        dir
+    }
+
+    /// Write an SSTable with the given entries and return its metadata.
+    async fn write_test_sst(
+        dir: &Path,
+        file_number: u64,
+        entries: &[(Vec<u8>, SequenceNumber, ValueType, Vec<u8>)],
+    ) -> SsTableMeta {
+        let path = sst_path(dir, file_number);
+        let opts = Options::default();
+        let mut writer = SsTableWriter::create(&path, &opts)
+            .await
+            .expect("create writer");
+        for (user_key, seq, vt, value) in entries {
+            let key = InternalKey {
+                user_key: user_key.clone(),
+                sequence: *seq,
+                value_type: *vt,
+            };
+            writer.add(&key, value).await.expect("add entry");
+        }
+        writer.finish(file_number).await.expect("finish writer")
+    }
+
+    #[compio::test]
+    async fn standalone_compaction_basic() {
+        let dir = test_dir("standalone_basic");
+
+        // Write two input SSTables with overlapping key ranges.
+        let meta1 = write_test_sst(
+            &dir,
+            1,
+            &[
+                (
+                    b"a".to_vec(),
+                    SequenceNumber::new(1),
+                    ValueType::Put,
+                    b"v1".to_vec(),
+                ),
+                (
+                    b"c".to_vec(),
+                    SequenceNumber::new(2),
+                    ValueType::Put,
+                    b"v2".to_vec(),
+                ),
+            ],
+        )
+        .await;
+        let meta2 = write_test_sst(
+            &dir,
+            2,
+            &[
+                (
+                    b"b".to_vec(),
+                    SequenceNumber::new(3),
+                    ValueType::Put,
+                    b"v3".to_vec(),
+                ),
+                (
+                    b"d".to_vec(),
+                    SequenceNumber::new(4),
+                    ValueType::Put,
+                    b"v4".to_vec(),
+                ),
+            ],
+        )
+        .await;
+
+        let task = CompactionTask {
+            source_level: 0,
+            source_files: vec![meta1],
+            target_level: 1,
+            target_files: vec![meta2],
+            smallest_snapshot: SequenceNumber::new(1),
+            is_bottom_level: true,
+        };
+
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let result =
+            execute_compaction_standalone(task, dir.clone(), Options::default(), 10, cancelled)
+                .await
+                .expect("compaction should succeed");
+
+        // Should produce at least one output file.
+        assert!(!result.new_files.is_empty());
+        // Should mark both input files as deleted.
+        assert_eq!(result.deleted_files.len(), 2);
+        assert!(result.deleted_files.contains(&(0, 1)));
+        assert!(result.deleted_files.contains(&(1, 2)));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[compio::test]
+    async fn standalone_compaction_cancelled_immediately() {
+        let dir = test_dir("standalone_cancel");
+
+        // Write an input SSTable.
+        let meta = write_test_sst(
+            &dir,
+            1,
+            &[
+                (
+                    b"a".to_vec(),
+                    SequenceNumber::new(1),
+                    ValueType::Put,
+                    b"v1".to_vec(),
+                ),
+                (
+                    b"b".to_vec(),
+                    SequenceNumber::new(2),
+                    ValueType::Put,
+                    b"v2".to_vec(),
+                ),
+            ],
+        )
+        .await;
+
+        let task = CompactionTask {
+            source_level: 0,
+            source_files: vec![meta],
+            target_level: 1,
+            target_files: vec![],
+            smallest_snapshot: SequenceNumber::new(1),
+            is_bottom_level: true,
+        };
+
+        // Set cancelled before running.
+        let cancelled = Arc::new(AtomicBool::new(true));
+        let result =
+            execute_compaction_standalone(task, dir.clone(), Options::default(), 10, cancelled)
+                .await
+                .expect("compaction should succeed even when cancelled");
+
+        // Cancelled immediately — returns a no-op result so the caller does
+        // not delete input files without replacements.
+        assert!(result.new_files.is_empty());
+        assert!(result.deleted_files.is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

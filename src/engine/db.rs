@@ -7,10 +7,16 @@
 use std::{
     cell::{Cell, RefCell},
     collections::HashSet,
+    num::NonZeroUsize,
     path::{Path, PathBuf},
     rc::Rc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
+use compio::dispatcher::Dispatcher;
 use snafu::Snafu;
 
 use crate::{
@@ -21,10 +27,6 @@ use crate::{
     types::{InternalKey, LookupResult, Options, SequenceNumber, ValueType},
     wal::{WalEntry, WalError, WalReader, WalWriter},
 };
-
-// ---------------------------------------------------------------------------
-// Error type
-// ---------------------------------------------------------------------------
 
 /// Top-level database errors.
 #[derive(Debug, Snafu)]
@@ -94,10 +96,6 @@ impl From<ManifestError> for Error {
     }
 }
 
-// ---------------------------------------------------------------------------
-// WriteBatch
-// ---------------------------------------------------------------------------
-
 /// A batch of write operations applied atomically.
 #[derive(Debug, Clone, Default)]
 pub struct WriteBatch {
@@ -146,10 +144,6 @@ impl WriteBatch {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Db
-// ---------------------------------------------------------------------------
-
 /// The main database handle. Cheaply cloneable (shared via `Rc`).
 ///
 /// All public methods take `&self` and use interior mutability. This is safe
@@ -190,6 +184,10 @@ pub(crate) struct DbInner {
     next_file_number: Cell<u64>,
     /// Snapshot registry tracking live point-in-time snapshots.
     pub(crate) snapshots: crate::snapshot::SnapshotRegistry,
+    /// Dispatcher for running compaction on worker threads.
+    dispatcher: RefCell<Option<Dispatcher>>,
+    /// Shared cancellation flag for graceful compaction shutdown.
+    compaction_cancelled: Arc<AtomicBool>,
 }
 
 impl Db {
@@ -457,8 +455,16 @@ impl Db {
             .borrow_mut()
             .take()
             .expect("manifest writer missing");
-        manifest.add_edit(&edit).await?;
-        manifest.sync().await?;
+        let edit_result = manifest.add_edit(&edit).await;
+        if let Err(e) = edit_result {
+            *self.inner.manifest.borrow_mut() = Some(manifest);
+            return Err(e.into());
+        }
+        let sync_result = manifest.sync().await;
+        if let Err(e) = sync_result {
+            *self.inner.manifest.borrow_mut() = Some(manifest);
+            return Err(e.into());
+        }
         *self.inner.manifest.borrow_mut() = Some(manifest);
 
         // 5. Update version.
@@ -485,12 +491,19 @@ impl Db {
     /// Run compaction if needed. Called after flush.
     ///
     /// Checks whether any level exceeds its compaction threshold and, if so,
-    /// executes the compaction inline (on the current thread).
+    /// dispatches the compaction to a worker thread via [`Dispatcher`]. The
+    /// manifest/version update is applied on the main thread after the worker
+    /// completes.
     ///
     /// # Errors
     ///
-    /// Returns [`Error`] on I/O failure during compaction.
+    /// Returns [`Error`] on I/O failure during compaction or dispatch failure.
     async fn maybe_compact(&self) -> Result<(), Error> {
+        // Skip compaction if shutdown has been signalled.
+        if self.inner.compaction_cancelled.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+
         let task = {
             let version = self.inner.version.borrow();
             crate::compaction::pick_compaction(&version, &self.inner.options)
@@ -507,21 +520,48 @@ impl Db {
             .smallest(SequenceNumber::new(self.inner.last_sequence.get()));
         task.smallest_snapshot = smallest_snapshot;
 
-        // Reserve file numbers for output files (estimate: up to 100).
+        // Pre-allocate file numbers on the main thread for output files (up to
+        // 100). The worker thread uses these without contention.
         let file_num_start = alloc_file_number(&self.inner);
         let reserved = 99u64;
         self.inner
             .next_file_number
             .set(self.inner.next_file_number.get() + reserved);
 
-        let result = crate::compaction::execute_compaction(
-            &task,
-            &self.inner.table_cache,
-            &self.inner.path,
-            &self.inner.options,
-            file_num_start,
-        )
-        .await?;
+        // Gather owned data for the dispatch closure.
+        let db_path = self.inner.path.clone();
+        let options = self.inner.options.clone();
+        let cancelled = self.inner.compaction_cancelled.clone();
+        let target_level = task.target_level;
+
+        // Dispatch compaction to a worker thread.
+        let rx = {
+            let dispatcher_ref = self.inner.dispatcher.borrow();
+            let Some(dispatcher) = dispatcher_ref.as_ref() else {
+                // Dispatcher already shut down (close was called).
+                return Ok(());
+            };
+            dispatcher
+                .dispatch(move || async move {
+                    crate::compaction::execute_compaction_standalone(
+                        task,
+                        db_path,
+                        options,
+                        file_num_start,
+                        cancelled,
+                    )
+                    .await
+                })
+                .map_err(|_| Error::Io {
+                    source: std::io::Error::other("compaction dispatcher closed"),
+                })?
+        };
+        // RefCell borrow dropped before await.
+
+        // Wait for the worker thread result.
+        let result = rx.await.map_err(|_| Error::Io {
+            source: std::io::Error::other("compaction worker cancelled or panicked"),
+        })??;
 
         if result.new_files.is_empty() && result.deleted_files.is_empty() {
             return Ok(());
@@ -537,7 +577,7 @@ impl Db {
             new_files: result
                 .new_files
                 .iter()
-                .map(|m| (task.target_level, m.clone()))
+                .map(|m| (target_level, m.clone()))
                 .collect(),
             deleted_files: result.deleted_files.clone(),
             next_file_number: Some(self.inner.next_file_number.get()),
@@ -551,8 +591,16 @@ impl Db {
             .borrow_mut()
             .take()
             .expect("manifest writer missing");
-        manifest.add_edit(&edit).await?;
-        manifest.sync().await?;
+        let edit_result = manifest.add_edit(&edit).await;
+        if let Err(e) = edit_result {
+            *self.inner.manifest.borrow_mut() = Some(manifest);
+            return Err(e.into());
+        }
+        let sync_result = manifest.sync().await;
+        if let Err(e) = sync_result {
+            *self.inner.manifest.borrow_mut() = Some(manifest);
+            return Err(e.into());
+        }
         *self.inner.manifest.borrow_mut() = Some(manifest);
 
         // Update version.
@@ -577,15 +625,15 @@ impl Db {
             .borrow_mut()
             .take()
             .expect("manifest writer missing after compaction edit");
-        manifest.compact(&current_version).await?;
+        let compact_result = manifest.compact(&current_version).await;
+        if let Err(e) = compact_result {
+            *self.inner.manifest.borrow_mut() = Some(manifest);
+            return Err(e.into());
+        }
         *self.inner.manifest.borrow_mut() = Some(manifest);
 
         Ok(())
     }
-
-    // -----------------------------------------------------------------------
-    // Private helpers
-    // -----------------------------------------------------------------------
 
     /// Check if writes should be stalled due to backpressure.
     ///
@@ -612,6 +660,13 @@ impl Db {
 
         let manifest = ManifestWriter::create(path.join("MANIFEST"), &initial_version).await?;
 
+        let dispatcher = Dispatcher::builder()
+            .worker_threads(NonZeroUsize::new(2).expect("non-zero"))
+            .concurrent(false)
+            .thread_names(|i| format!("crave-compact-{i}"))
+            .build()
+            .map_err(|e| Error::Io { source: e })?;
+
         let inner = DbInner {
             table_cache: TableCache::new(path.clone(), options.max_open_files),
             path,
@@ -624,6 +679,8 @@ impl Db {
             last_sequence: Cell::new(initial_version.last_sequence.get()),
             next_file_number: Cell::new(initial_version.next_file_number),
             snapshots: crate::snapshot::SnapshotRegistry::new(),
+            dispatcher: RefCell::new(Some(dispatcher)),
+            compaction_cancelled: Arc::new(AtomicBool::new(false)),
         };
 
         Ok(Self {
@@ -677,6 +734,13 @@ impl Db {
         // Remove orphan files left by incomplete operations or crashes.
         cleanup_orphans(&path, &current_version)?;
 
+        let dispatcher = Dispatcher::builder()
+            .worker_threads(NonZeroUsize::new(2).expect("non-zero"))
+            .concurrent(false)
+            .thread_names(|i| format!("crave-compact-{i}"))
+            .build()
+            .map_err(|e| Error::Io { source: e })?;
+
         let inner = DbInner {
             table_cache: TableCache::new(path.clone(), options.max_open_files),
             path,
@@ -689,6 +753,8 @@ impl Db {
             last_sequence: Cell::new(max_seq),
             next_file_number: Cell::new(next_file_number),
             snapshots: crate::snapshot::SnapshotRegistry::new(),
+            dispatcher: RefCell::new(Some(dispatcher)),
+            compaction_cancelled: Arc::new(AtomicBool::new(false)),
         };
 
         Ok(Self {
@@ -761,10 +827,6 @@ impl Db {
         let result = reader.get(lookup_key).await?;
         Ok(result)
     }
-
-    // -----------------------------------------------------------------------
-    // Snapshots and iteration
-    // -----------------------------------------------------------------------
 
     /// Create a point-in-time snapshot of the database.
     ///
@@ -859,30 +921,42 @@ impl Db {
         Ok(crate::db_iter::DbIterator::new(merge, seq, end_bound))
     }
 
-    // -----------------------------------------------------------------------
-    // Lifecycle
-    // -----------------------------------------------------------------------
-
     /// Close the database gracefully.
     ///
-    /// Flushes the active memtable (if non-empty), syncs the manifest, and
-    /// releases the WAL and manifest file handles. After calling `close`,
-    /// subsequent write operations will panic on the missing WAL/manifest.
+    /// Signals cancellation to any in-flight compaction, flushes the active
+    /// memtable (if non-empty), shuts down the dispatcher (waiting for
+    /// in-flight tasks), syncs the manifest, and releases file handles.
+    /// After calling `close`, subsequent write operations will panic on the
+    /// missing WAL/manifest.
     ///
     /// # Errors
     ///
     /// Returns [`Error`] on I/O failure during the final flush or manifest
     /// sync.
     pub async fn close(&self) -> Result<(), Error> {
-        // 1. Flush active memtable if non-empty.
+        // 1. Signal cancellation to any in-flight compaction.
+        self.inner
+            .compaction_cancelled
+            .store(true, Ordering::Relaxed);
+
+        // 2. Flush active memtable if non-empty.
         if !self.inner.memtable.borrow().is_empty() {
             self.flush().await?;
         }
 
-        // 2. Take ownership of WAL to drop it (closes the file).
+        // 3. Shut down dispatcher (waits for in-flight tasks to finish).
+        let dispatcher = self.inner.dispatcher.borrow_mut().take();
+        if let Some(dispatcher) = dispatcher {
+            dispatcher
+                .join()
+                .await
+                .map_err(|e| Error::Io { source: e })?;
+        }
+
+        // 4. Take ownership of WAL to drop it (closes the file).
         let _ = self.inner.wal.borrow_mut().take();
 
-        // 3. Sync and drop the manifest.
+        // 5. Sync and drop the manifest.
         let manifest = self.inner.manifest.borrow_mut().take();
         if let Some(manifest) = manifest {
             manifest.sync().await?;
@@ -892,10 +966,6 @@ impl Db {
         Ok(())
     }
 }
-
-// ---------------------------------------------------------------------------
-// Helper functions
-// ---------------------------------------------------------------------------
 
 /// Format a WAL file path.
 fn wal_path(db_path: &Path, file_number: u64) -> PathBuf {
@@ -1012,10 +1082,6 @@ fn cleanup_orphans(db_path: &Path, version: &Version) -> Result<(), Error> {
 
     Ok(())
 }
-
-// ---------------------------------------------------------------------------
-// Tests
-// ---------------------------------------------------------------------------
 
 #[cfg(test)]
 mod tests {
