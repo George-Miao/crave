@@ -1,4 +1,4 @@
-//! CraveDB is an embedded LSM-tree key-value database built on compio.
+//! Crave is an embedded LSM-tree key-value database built on compio.
 //!
 //! The public API is intentionally small: open a [`Db`], configure it with
 //! [`Options`], write with [`WriteBatch`], create point-in-time [`Snapshot`]s,
@@ -8,9 +8,9 @@
 //! # Example
 //!
 //! ```no_run
-//! use cravedb::{Db, Options, WriteBatch};
+//! use crave::{Db, Options, WriteBatch};
 //!
-//! # async fn demo() -> Result<(), cravedb::Error> {
+//! # async fn demo() -> Result<(), crave::Error> {
 //! let db = Db::open("./example-db", Options::default()).await?;
 //! db.put(b"hello", b"world").await?;
 //!
@@ -43,3 +43,8 @@ pub(crate) use self::{
     engine::{compaction, db, db_iter, iter, merge_iter, snapshot, table_cache},
     io::{block, manifest, sstable, util, wal},
 };
+
+#[cfg(feature = "remote")]
+pub mod cli;
+#[cfg(feature = "remote")]
+pub mod remote;
