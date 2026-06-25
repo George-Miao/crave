@@ -250,8 +250,10 @@ mod tests {
         let dir = test_dir("blocks");
         let path = dir.join("000003.sst");
 
-        let mut opts = Options::default();
-        opts.block_size = 64;
+        let opts = Options {
+            block_size: 64,
+            ..Options::default()
+        };
 
         let mut writer = SsTableWriter::create(&path, &opts).await.unwrap();
         let n = 50usize;

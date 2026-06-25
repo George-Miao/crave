@@ -482,7 +482,7 @@ mod tests {
         let raw = builder.finish();
         // The compressed block data (minus trailer) should be smaller than
         // uncompressed.
-        let data_portion = raw.len() - (1 * 4 + 4); // minus restart array
+        let data_portion = raw.len() - (4 + 4); // minus restart array
         assert!(
             data_portion < uncompressed_size,
             "expected prefix compression savings: data={data_portion} vs \
