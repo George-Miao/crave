@@ -16,11 +16,11 @@
 
 **Goal**: Working in-memory sorted store.
 
-- [ ] Implement arena-based skip list (indices into `Vec<Node>`, no `Box`/`unsafe`)
-- [ ] Implement `MemTable` with `insert(&self)`, `get(&self) -> LookupResult`, `iter()`
-- [ ] Interior mutability via `RefCell` for the arena (single-writer invariant)
-- [ ] Memory accounting (`Cell<usize>`)
-- [ ] Unit tests: insert/get, ordering, tombstones, iteration, `LookupResult` variants
+- [x] Implement arena-based skip list (indices into `Vec<Node>`, no `Box`/`unsafe`)
+- [x] Implement `MemTable` with `insert(&self)`, `get(&self) -> LookupResult`, `iter()`
+- [x] Interior mutability via `RefCell` for the arena (single-writer invariant)
+- [x] Memory accounting (`Cell<usize>`)
+- [x] Unit tests: insert/get, ordering, tombstones, iteration, `LookupResult` variants
 
 ## Phase 3: WAL
 

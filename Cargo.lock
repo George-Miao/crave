@@ -65,6 +65,7 @@ name = "compdb-io"
 version = "0.1.0"
 dependencies = [
  "bytes",
+ "compdb-algo",
  "compio",
  "crc32fast",
  "snafu",

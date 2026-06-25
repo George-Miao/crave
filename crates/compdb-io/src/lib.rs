@@ -4,3 +4,5 @@
 //! - Write-ahead log (WAL)
 //! - SSTable file reader and writer
 //! - Manifest file persistence
+
+pub mod wal;

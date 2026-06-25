@@ -5,7 +5,8 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
-compio.workspace    = true
-snafu.workspace     = true
-bytes.workspace     = true
-crc32fast.workspace = true
+compdb-algo.workspace = true
+compio.workspace      = true
+snafu.workspace       = true
+bytes.workspace       = true
+crc32fast.workspace   = true
