@@ -31,7 +31,7 @@
 - [x] Implement `WalWriter` with `append(&mut self, seq, entries)` and sync (using compio file I/O)
 - [x] Implement `WalReader` for recovery (reconstruct `InternalKey` per entry using `seq + i`)
 - [x] Unit tests: write/read roundtrip, multi-block records, CRC verification
-- [ ] Integration test: write entries, "crash" (drop), recover from WAL
+- [x] Integration test: write entries, "crash" (drop), recover from WAL
 
 ## Phase 4: SSTable
 
@@ -44,7 +44,7 @@
   - `AsyncReadManagedAt` (buffer pool) for io_uring — zero-allocation block reads
   - `AsyncReadAt` fallback for non-io_uring platforms (compio handles transparently)
 - [x] Implement bloom filter (builder with `Vec<u64>` hashes, reader — operates on **user keys** only)
-- [ ] Implement `AsyncKvIterator` for `SsTableIter` (async next)
+- [x] Implement `AsyncKvIterator` for `SsTableIter` (async next)
 - [ ] Configure `ProactorBuilder::buffer_pool_buffer_len` to match SSTable block size
 - [x] Unit tests: block roundtrip, SSTable write/read, bloom filter accuracy, footer magic
 - [ ] Benchmark: SSTable read latency (managed vs owned buffers)
@@ -57,10 +57,10 @@
 - [x] Implement `ManifestWriter` (open/create with `flock`, append version edits)
 - [ ] Implement manifest compaction (in-place: append snapshot record + truncate, preserving flock inode)
 - [x] Implement `ManifestReader` (scan for last Snapshot tag, replay edits)
-- [ ] Implement full recovery flow (flock MANIFEST → replay edits → find `log_number` + `prev_log_number` → replay WALs)
-- [ ] Implement orphan-file cleanup on recovery (delete `*.sst`/`*.wal` not referenced by the recovered Version)
-- [ ] Implement directory fsync after file create/rename/delete (durable file existence)
-- [ ] Integration test: create DB, write data, close, reopen, verify data
+- [x] Implement full recovery flow (flock MANIFEST → replay edits → find `log_number` + `prev_log_number` → replay WALs)
+- [x] Implement orphan-file cleanup on recovery (delete `*.sst`/`*.wal` not referenced by the recovered Version)
+- [x] Implement directory fsync after file create/rename/delete (durable file existence)
+- [x] Integration test: create DB, write data, close, reopen, verify data
 - [ ] Crash test: kill mid-flush, verify orphan cleanup + recovery correctness
 
 ## Phase 6: Read/Write Integration
@@ -74,7 +74,7 @@
 - [x] Implement `Db::get` (memtable → imm_memtable → L0 → L1..Lmax, returning owned `LookupResult`)
 - [x] Enforce RefCell invariant: borrow guard dropped before every `.await`
 - [x] Implement memtable flush (freeze → SSTable → manifest update → delete old WAL)
-- [ ] Implement write stall / backpressure (soft/hard L0 limits, pending-imm-memtable check)
+- [x] Implement write stall / backpressure (soft/hard L0 limits, pending-imm-memtable check)
 - [x] Implement `WriteBatch` (inserted whole; threshold check only at batch boundary)
 - [x] Integration tests: basic CRUD, persistence across restarts
 
@@ -86,8 +86,8 @@
 - [x] Implement `TableCache` (bounded LRU of `Rc<SsTableReader>`, keyed by file number)
 - [x] Add `max_open_files` to `Options`; route the read path through `TableCache::get_reader`
 - [x] `TableCache::get_reader` releases RefCell borrow before awaiting file open on miss
-- [ ] On file deletion, evict from both `TableCache` and `BlockCache`
-- [ ] Integrate caches into SSTable read path
+- [x] On file deletion, evict from both `TableCache` and `BlockCache`
+- [x] Integrate caches into SSTable read path
 - [x] Unit tests: cache hit/miss/eviction (both caches)
 - [ ] Test: open more SSTables than `max_open_files`, verify no fd exhaustion
 - [ ] Benchmark: read performance with/without cache
@@ -97,29 +97,29 @@
 **Goal**: Background compaction to maintain performance.
 
 - [x] Implement `AsyncKvIterator` trait and `MergeIterator` (binary heap, async next)
-- [ ] Implement compaction scheduler (pick files/levels)
-- [ ] Implement compaction executor: takes owned `CompactionTask` + `Range<u64>` file numbers, returns `CompactionResult`
-- [ ] Implement version/tombstone dropping (drop old version iff `seq < smallest_snapshot`; drop tombstone iff also `is_bottom_level`)
-- [ ] Capture `smallest_snapshot` + `is_bottom_level` on the main thread when building the task
+- [x] Implement compaction scheduler (pick files/levels)
+- [x] Implement compaction executor: takes owned `CompactionTask` + `Range<u64>` file numbers, returns `CompactionResult`
+- [x] Implement version/tombstone dropping (drop old version iff `seq < smallest_snapshot`; drop tombstone iff also `is_bottom_level`)
+- [x] Capture `smallest_snapshot` + `is_bottom_level` on the main thread when building the task
 - [ ] Use `Dispatcher` to run compaction on worker threads (separate compio runtimes, `'static` closures)
 - [ ] Pre-allocate file-number range on main thread, move by value into dispatch closure
 - [ ] Use `AsyncReadMultiAt` for streaming sequential block reads during compaction
 - [ ] Use `CancelToken` for graceful compaction cancellation on shutdown
-- [ ] Integrate compaction into DB engine (trigger after flush, periodic check)
-- [ ] Update manifest after compaction; apply `VersionEdit` on main thread
-- [ ] File reference counting via `Rc<Version>` — delete obsolete files only when refcount drops
-- [ ] Delete obsolete files
-- [ ] Integration tests: write enough data to trigger compaction, verify correctness
+- [x] Integrate compaction into DB engine (trigger after flush, periodic check)
+- [x] Update manifest after compaction; apply `VersionEdit` on main thread
+- [x] File reference counting via `Rc<Version>` — delete obsolete files only when refcount drops
+- [x] Delete obsolete files
+- [x] Integration tests: write enough data to trigger compaction, verify correctness
 
 ## Phase 9: Iterators & Snapshots
 
 **Goal**: Range scans and consistent reads.
 
 - [x] Implement `DbIterator` (merge iterator over memtable + SSTables via `AsyncKvIterator`)
-- [ ] Implement `Snapshot { sequence, version: Rc<Version>, inner: Rc<DbInner> }`
-- [ ] Implement `Db::iter` and `Db::range`
-- [ ] Ensure snapshots prevent premature tombstone/value deletion in compaction
-- [ ] Integration tests: iteration correctness, snapshot isolation
+- [x] Implement `Snapshot { sequence, version: Rc<Version>, inner: Rc<DbInner> }`
+- [x] Implement `Db::iter` and `Db::range`
+- [x] Ensure snapshots prevent premature tombstone/value deletion in compaction
+- [x] Integration tests: iteration correctness, snapshot isolation
 
 ## Phase 10: Polish & Optimization
 
