@@ -18,8 +18,9 @@
 //! snapshot are always preserved.
 
 use std::{
+    io,
     path::{Path, PathBuf},
-    rc::Rc,
+    rc::{Rc, Weak},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -32,6 +33,7 @@ use crate::{
     manifest::Version,
     merge_iter::{IterSource, MergeIterator},
     sstable::{SsTableMeta, SsTableReader, SsTableWriter},
+    table_cache::TableCache,
     types::{Entry, Options, SequenceNumber, ValueType},
 };
 
@@ -71,6 +73,101 @@ pub struct CompactionResult {
     pub new_files: Vec<SsTableMeta>,
     /// Input files that are now obsolete: `(level, file_number)`.
     pub deleted_files: Vec<(usize, u64)>,
+}
+
+/// Deferred deletion queue for SSTables removed from the current version.
+///
+/// Every version installed by the database is tracked weakly. An obsolete file
+/// remains queued while any live version still references it, or while a table
+/// reader is owned outside the cache by an iterator.
+#[derive(Debug, Default)]
+pub(crate) struct DeferredSstDeletion {
+    versions: Vec<Weak<Version>>,
+    pending: Vec<(u64, PathBuf)>,
+}
+
+impl DeferredSstDeletion {
+    /// Create an empty queue tracking the initial database version.
+    pub(crate) fn new(version: &Rc<Version>) -> Self {
+        Self {
+            versions: vec![Rc::downgrade(version)],
+            pending: Vec::new(),
+        }
+    }
+
+    /// Track a newly installed version.
+    pub(crate) fn track_version(&mut self, version: &Rc<Version>) {
+        self.versions.push(Rc::downgrade(version));
+    }
+
+    /// Queue files made obsolete by an installed version edit.
+    pub(crate) fn queue(&mut self, db_path: &Path, deleted_files: &[(usize, u64)]) {
+        self.pending.extend(
+            deleted_files
+                .iter()
+                .map(|&(_, file_number)| (file_number, sst_path(db_path, file_number))),
+        );
+    }
+
+    /// Remove every queued file that has no live version or reader pin.
+    ///
+    /// Successfully removed and already-absent files leave the queue. Failed
+    /// removals stay queued so a later explicit cleanup can report or retry
+    /// them.
+    pub(crate) fn reclaim(&mut self, table_cache: &TableCache) -> io::Result<usize> {
+        self.versions.retain(|version| version.strong_count() > 0);
+        let mut removed = 0;
+        let mut first_error = None;
+        let mut index = 0;
+
+        while index < self.pending.len() {
+            let (file_number, path) = &self.pending[index];
+            let referenced = self.versions.iter().any(|version| {
+                version.upgrade().is_some_and(|version| {
+                    version
+                        .levels
+                        .iter()
+                        .flatten()
+                        .any(|meta| meta.file_number == *file_number)
+                })
+            });
+            if referenced || table_cache.is_pinned(*file_number) {
+                index += 1;
+                continue;
+            }
+
+            table_cache.evict(*file_number);
+            match crate::io::remove_file(path) {
+                Ok(()) => {
+                    table_cache.forget(*file_number);
+                    self.pending.swap_remove(index);
+                    removed += 1;
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    table_cache.forget(*file_number);
+                    self.pending.swap_remove(index);
+                    removed += 1;
+                }
+                Err(error) => {
+                    if first_error.is_none() {
+                        first_error = Some(error);
+                    }
+                    index += 1;
+                }
+            }
+        }
+
+        match first_error {
+            Some(error) => Err(error),
+            None => Ok(removed),
+        }
+    }
+
+    /// Number of files awaiting reclamation.
+    #[cfg(test)]
+    pub(crate) fn pending_len(&self) -> usize {
+        self.pending.len()
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -355,6 +452,7 @@ pub async fn execute_compaction_standalone(
     let mut new_files: Vec<SsTableMeta> = Vec::new();
     let mut current_file_number = file_number_start;
     let mut writer: Option<SsTableWriter> = None;
+    let mut last_output_user_key: Option<Vec<u8>> = None;
     let mut was_cancelled = false;
 
     while let Some(entry) = merge_iter.next().await.map_err(|e| Error::Corruption {
@@ -370,19 +468,21 @@ pub async fn execute_compaction_standalone(
             continue;
         }
 
-        // Ensure we have an open writer.
-        if writer.is_none() {
-            let path = sst_path(&db_path, current_file_number);
-            let w = SsTableWriter::create(&path, &options).await?;
-            writer = Some(w);
-        }
-
-        let w = writer.as_mut().expect("writer just created");
-        w.add(&entry.key, &entry.value).await?;
-
-        // Split if output exceeds max size.
-        if w.current_size() >= MAX_OUTPUT_FILE_SIZE {
-            let finished_writer = writer.take().expect("writer present");
+        // Split only between user-key groups. A group may make one output file
+        // exceed the target, but keeping it intact prevents overlapping file
+        // boundaries and preserves point/range lookup assumptions.
+        let starts_new_user_key = last_output_user_key
+            .as_deref()
+            .is_some_and(|last| last != entry.key.user_key.as_slice());
+        let should_split = writer.as_ref().is_some_and(|current| {
+            starts_new_user_key && current.current_size() >= MAX_OUTPUT_FILE_SIZE
+        });
+        if should_split {
+            let Some(finished_writer) = writer.take() else {
+                return Err(Error::Corruption {
+                    message: "compaction output writer disappeared before split".to_string(),
+                });
+            };
             let meta = finished_writer.finish(current_file_number).await?;
             new_files.push(meta);
             current_file_number += 1;
@@ -393,6 +493,20 @@ pub async fn execute_compaction_standalone(
                 break;
             }
         }
+
+        // Ensure we have an open writer.
+        if writer.is_none() {
+            let path = sst_path(&db_path, current_file_number);
+            writer = Some(SsTableWriter::create(&path, &options).await?);
+        }
+
+        let Some(current_writer) = writer.as_mut() else {
+            return Err(Error::Corruption {
+                message: "compaction output writer was not created".to_string(),
+            });
+        };
+        current_writer.add(&entry.key, &entry.value).await?;
+        last_output_user_key = Some(entry.key.user_key.clone());
     }
 
     // On cancellation, clean up any partial output files and return a no-op
@@ -789,6 +903,112 @@ mod tests {
     }
 
     #[compio::test]
+    async fn standalone_compaction_keeps_user_key_groups_in_output_files() {
+        let dir = test_dir("standalone_grouped_outputs");
+        let large_value = vec![b'x'; 512 * 1024];
+        let mut entries = Vec::new();
+        for user_key in [b"a".as_slice(), b"b", b"c", b"d"] {
+            for sequence in (1..=5).rev() {
+                let mut value = large_value.clone();
+                value[0] = user_key[0];
+                value[1] = u8::try_from(sequence).expect("test sequence number must fit in a u8");
+                entries.push((
+                    user_key.to_vec(),
+                    SequenceNumber::new(sequence),
+                    ValueType::Put,
+                    value,
+                ));
+            }
+        }
+        let input = write_test_sst(&dir, 1, &entries).await;
+        let task = CompactionTask {
+            source_level: 0,
+            source_files: vec![input],
+            target_level: 1,
+            target_files: Vec::new(),
+            smallest_snapshot: SequenceNumber::new(1),
+            is_bottom_level: false,
+        };
+
+        let result = execute_compaction_standalone(
+            task,
+            dir.clone(),
+            Options::default(),
+            10,
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await
+        .expect("compaction should succeed");
+        assert!(
+            result.new_files.len() >= 3,
+            "expected several output files, got {}",
+            result.new_files.len(),
+        );
+
+        for boundary in result.new_files.windows(2) {
+            assert_ne!(
+                boundary[0].largest_key.user_key, boundary[1].smallest_key.user_key,
+                "output boundary divided one user key",
+            );
+        }
+
+        let start = InternalKey::lookup_key(b"b".to_vec(), SequenceNumber::new(5));
+        let mut sources = Vec::new();
+        for meta in &result.new_files {
+            let path = sst_path(&dir, meta.file_number);
+            let reader = Rc::new(
+                SsTableReader::open(&path)
+                    .await
+                    .expect("open compaction output"),
+            );
+            sources.push(IterSource::SsTable(SsTableIter::bounded(
+                reader,
+                Some(&start),
+                Some(b"d"),
+            )));
+        }
+        let mut merged = MergeIterator::new(sources);
+        let mut range = Vec::new();
+        let mut previous_user_key = None;
+        while let Some(entry) = merged.next().await.expect("read compaction output") {
+            assert!(entry.key.user_key.as_slice() >= b"b".as_slice());
+            assert!(entry.key.user_key.as_slice() < b"d".as_slice());
+            if previous_user_key.as_deref() == Some(entry.key.user_key.as_slice()) {
+                continue;
+            }
+            previous_user_key = Some(entry.key.user_key.clone());
+            range.push((entry.key.user_key, entry.key.sequence, entry.value[1]));
+        }
+        assert_eq!(
+            range,
+            vec![
+                (b"b".to_vec(), SequenceNumber::new(5), 5),
+                (b"c".to_vec(), SequenceNumber::new(5), 5),
+            ],
+        );
+
+        let meta = result
+            .new_files
+            .iter()
+            .find(|meta| {
+                meta.smallest_key.user_key.as_slice() <= b"b".as_slice()
+                    && meta.largest_key.user_key.as_slice() >= b"b".as_slice()
+            })
+            .expect("output containing b");
+        let reader = SsTableReader::open(sst_path(&dir, meta.file_number))
+            .await
+            .expect("open point lookup output");
+        let lookup = InternalKey::lookup_key(b"b".to_vec(), SequenceNumber::new(5));
+        let point = reader.get(&lookup).await.expect("point lookup");
+        assert_eq!(
+            point,
+            crate::types::LookupResult::Found(entries[5].3.clone())
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[compio::test]
     async fn standalone_compaction_cancelled_immediately() {
         let dir = test_dir("standalone_cancel");
 
@@ -833,6 +1053,56 @@ mod tests {
         // not delete input files without replacements.
         assert!(result.new_files.is_empty());
         assert!(result.deleted_files.is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn deferred_deletion_waits_for_last_version_pin() {
+        let dir = test_dir("deferred_version");
+        let file_number = 7;
+        let path = sst_path(&dir, file_number);
+        std::fs::write(&path, b"old table").expect("create obsolete table");
+
+        let mut version = Version::new(3);
+        version.levels[0].push(make_meta(file_number, 9, b"a", b"z"));
+        let version = Rc::new(version);
+        let mut deferred = DeferredSstDeletion::new(&version);
+        deferred.queue(&dir, &[(0, file_number)]);
+        let cache = TableCache::new(dir.clone(), 4);
+
+        assert_eq!(deferred.reclaim(&cache).expect("defer pinned file"), 0);
+        assert!(path.exists());
+        assert_eq!(deferred.pending_len(), 1);
+
+        drop(version);
+        assert_eq!(deferred.reclaim(&cache).expect("reclaim unpinned file"), 1);
+        assert!(!path.exists());
+        assert_eq!(deferred.pending_len(), 0);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn deferred_deletion_reports_and_retries_io_failure() {
+        let dir = test_dir("deferred_error");
+        let file_number = 8;
+        let path = sst_path(&dir, file_number);
+        std::fs::write(&path, b"obsolete table").expect("create obsolete table");
+
+        let version = Rc::new(Version::new(3));
+        let mut deferred = DeferredSstDeletion::new(&version);
+        deferred.queue(&dir, &[(0, file_number)]);
+        let cache = TableCache::new(dir.clone(), 4);
+
+        crate::io::fault::fail_next_delete();
+        assert!(deferred.reclaim(&cache).is_err());
+        assert!(path.exists());
+        assert_eq!(deferred.pending_len(), 1);
+
+        assert_eq!(deferred.reclaim(&cache).expect("retry deletion"), 1);
+        assert!(!path.exists());
+        assert_eq!(deferred.pending_len(), 0);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

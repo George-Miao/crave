@@ -15,54 +15,106 @@
 //! user keys from different sources are interleaved correctly (newest sequence
 //! number first for the same user key).
 
-use std::{cmp::Ordering, collections::BinaryHeap};
+use std::{
+    cmp::Ordering,
+    collections::{BinaryHeap, VecDeque},
+    rc::Rc,
+};
 
 use crate::{
     iter::{AsyncKvIterator, SsTableIter},
     memtable::MemTable,
     sstable::SsTableError,
-    types::Entry,
+    types::{Entry, InternalKey},
 };
 
-/// Adapter wrapping a memtable's entries as an [`AsyncKvIterator`].
+/// Lazily cloned, bounded adapter over a pinned memtable.
 ///
-/// Since memtable access is synchronous, this collects all entries upfront
-/// (in sorted internal-key order) and yields them one by one. The memtable is
-/// only borrowed during construction.
+/// The adapter keeps the memtable alive and copies at most a small batch of
+/// entries at a time. This avoids copying a complete memtable before a scan can
+/// return its first result.
 #[derive(Debug)]
 pub struct MemTableIteratorAdapter {
-    /// Pre-collected entries in internal-key order.
-    entries: Vec<Entry>,
-    /// Current position within `entries`.
-    pos: usize,
+    /// Pinned memtable backing this source.
+    memtable: Rc<MemTable>,
+    /// Inclusive internal-key lower bound for the first batch.
+    start: Option<InternalKey>,
+    /// Exclusive user-key upper bound.
+    end: Option<Vec<u8>>,
+    /// Last internal key copied into a completed batch.
+    cursor: Option<InternalKey>,
+    /// Small owned batch that can live across asynchronous merge calls.
+    buffered: VecDeque<Entry>,
+    /// Whether the bounded source has been exhausted.
+    done: bool,
 }
 
 impl MemTableIteratorAdapter {
-    /// Create from a memtable, collecting all entries in sorted order.
-    ///
-    /// The resulting adapter owns cloned copies of the entries; the memtable
-    /// can be dropped or mutated afterwards without affecting iteration.
-    pub fn new(memtable: &MemTable) -> Self {
-        let mut entries = Vec::with_capacity(memtable.len());
-        let mut iter = memtable.iter();
+    /// Maximum entries copied from the memtable in one batch.
+    const BATCH_SIZE: usize = 64;
+
+    /// Create an adapter for an inclusive internal-key lower bound and an
+    /// exclusive user-key upper bound.
+    pub fn bounded(
+        memtable: Rc<MemTable>,
+        start: Option<InternalKey>,
+        end: Option<Vec<u8>>,
+    ) -> Self {
+        Self {
+            memtable,
+            start,
+            end,
+            cursor: None,
+            buffered: VecDeque::with_capacity(Self::BATCH_SIZE),
+            done: false,
+        }
+    }
+
+    /// Copy the next small batch from the pinned memtable.
+    fn refill(&mut self) {
+        if self.done {
+            return;
+        }
+
+        let mut iter = self.memtable.iter();
         while let Some((key, value)) = iter.next_entry() {
-            entries.push(Entry {
+            let after_cursor = self.cursor.as_ref().is_none_or(|cursor| key > cursor);
+            let after_start = self.start.as_ref().is_none_or(|start| key >= start);
+            if !after_cursor || !after_start {
+                continue;
+            }
+            if self
+                .end
+                .as_ref()
+                .is_some_and(|end| key.user_key.as_slice() >= end.as_slice())
+            {
+                self.done = true;
+                break;
+            }
+
+            self.buffered.push_back(Entry {
                 key: key.clone(),
                 value: value.to_vec(),
             });
+            if self.buffered.len() == Self::BATCH_SIZE {
+                break;
+            }
         }
-        Self { entries, pos: 0 }
+
+        if let Some(entry) = self.buffered.back() {
+            self.cursor = Some(entry.key.clone());
+        } else {
+            self.done = true;
+        }
     }
 }
 
 impl AsyncKvIterator for MemTableIteratorAdapter {
     async fn next(&mut self) -> Result<Option<Entry>, SsTableError> {
-        if self.pos >= self.entries.len() {
-            return Ok(None);
+        if self.buffered.is_empty() {
+            self.refill();
         }
-        let entry = self.entries[self.pos].clone();
-        self.pos += 1;
-        Ok(Some(entry))
+        Ok(self.buffered.pop_front())
     }
 }
 
@@ -266,7 +318,7 @@ mod tests {
 
     #[compio::test]
     async fn memtable_iterator_adapter_basic() {
-        let mt = MemTable::new();
+        let mt = Rc::new(MemTable::new());
         mt.insert(
             InternalKey {
                 user_key: b"bbb".to_vec(),
@@ -284,7 +336,7 @@ mod tests {
             b"val_a".to_vec(),
         );
 
-        let mut adapter = MemTableIteratorAdapter::new(&mt);
+        let mut adapter = MemTableIteratorAdapter::bounded(mt, None, None);
         let mut entries = Vec::new();
         while let Ok(Some(e)) = adapter.next().await {
             entries.push(e);
@@ -293,6 +345,44 @@ mod tests {
         assert_eq!(entries.len(), 2);
         assert_eq!(entries[0].key.user_key, b"aaa");
         assert_eq!(entries[1].key.user_key, b"bbb");
+    }
+
+    #[compio::test]
+    async fn memtable_adapter_is_bounded_and_lazy() {
+        const ENTRY_COUNT: usize = 1_000;
+        let mt = Rc::new(MemTable::new());
+        for i in 0..ENTRY_COUNT {
+            let user_key = format!("key-{i:04}").into_bytes();
+            mt.insert(
+                InternalKey {
+                    user_key,
+                    sequence: SequenceNumber::new(1),
+                    value_type: ValueType::Put,
+                },
+                vec![b'v'; 32],
+            );
+        }
+
+        let start = InternalKey::lookup_key(
+            b"key-0400".to_vec(),
+            SequenceNumber::new(SequenceNumber::MAX),
+        );
+        let mut adapter = MemTableIteratorAdapter::bounded(
+            Rc::clone(&mt),
+            Some(start),
+            Some(b"key-0410".to_vec()),
+        );
+
+        let first = adapter.next().await.unwrap().unwrap();
+        assert_eq!(first.key.user_key, b"key-0400");
+        assert!(adapter.buffered.len() < ENTRY_COUNT);
+
+        let mut keys = vec![first.key.user_key];
+        while let Some(entry) = adapter.next().await.unwrap() {
+            keys.push(entry.key.user_key);
+        }
+        assert_eq!(keys.len(), 10);
+        assert_eq!(keys.last().unwrap().as_slice(), b"key-0409");
     }
 
     #[compio::test]

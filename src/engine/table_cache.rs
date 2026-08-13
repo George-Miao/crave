@@ -18,7 +18,12 @@
 //! across await points without preventing future eviction of the cache slot
 //! (the `Rc` keeps the reader alive even after eviction).
 
-use std::{cell::RefCell, collections::HashMap, path::PathBuf, rc::Rc};
+use std::{
+    cell::RefCell,
+    collections::HashMap,
+    path::PathBuf,
+    rc::{Rc, Weak},
+};
 
 use crate::{db::Error, sstable::SsTableReader};
 
@@ -40,6 +45,9 @@ struct Inner {
     max_open_files: usize,
     /// Maps file_number → node index.
     map: HashMap<u64, usize>,
+    /// All reader handles opened for each file, including handles evicted from
+    /// the LRU while an iterator still owns them.
+    handles: HashMap<u64, Vec<Weak<SsTableReader>>>,
     /// Arena of nodes.
     nodes: Vec<CacheNode>,
     /// Free list of reusable node slots.
@@ -55,6 +63,7 @@ impl Inner {
         Self {
             max_open_files,
             map: HashMap::new(),
+            handles: HashMap::new(),
             nodes: Vec::new(),
             free: Vec::new(),
             head: NONE,
@@ -147,6 +156,10 @@ impl Inner {
 
         let idx = self.alloc_slot(file_number, reader);
         self.map.insert(file_number, idx);
+        self.handles
+            .entry(file_number)
+            .or_default()
+            .push(Rc::downgrade(&self.nodes[idx].reader));
         self.attach_head(idx);
     }
 
@@ -156,6 +169,39 @@ impl Inner {
             self.detach(idx);
             self.free.push(idx);
         }
+    }
+
+    /// Return whether a reader outside the cache still owns this file.
+    fn is_pinned(&mut self, file_number: u64) -> bool {
+        let cached_reader = self
+            .map
+            .get(&file_number)
+            .map(|&idx| Rc::downgrade(&self.nodes[idx].reader));
+        let Some(handles) = self.handles.get_mut(&file_number) else {
+            return false;
+        };
+
+        let mut pinned = false;
+        handles.retain(|handle| {
+            let Some(reader) = handle.upgrade() else {
+                return false;
+            };
+            let cache_owns_reader = cached_reader
+                .as_ref()
+                .is_some_and(|cached| Weak::ptr_eq(cached, handle));
+            // `reader` itself is one temporary strong reference. The cache may
+            // own one more; every other strong reference belongs to a caller.
+            if Rc::strong_count(&reader) > 1 + usize::from(cache_owns_reader) {
+                pinned = true;
+            }
+            true
+        });
+        pinned
+    }
+
+    /// Forget reader tracking after an obsolete file has been removed.
+    fn forget(&mut self, file_number: u64) {
+        self.handles.remove(&file_number);
     }
 
     /// Number of currently cached entries.
@@ -258,6 +304,19 @@ impl TableCache {
     /// no-op.
     pub fn evict(&self, file_number: u64) {
         self.inner.borrow_mut().evict(file_number);
+    }
+
+    /// Return whether an iterator or other caller owns a reader for
+    /// `file_number`.
+    pub(crate) fn is_pinned(&self, file_number: u64) -> bool {
+        self.inner.borrow_mut().is_pinned(file_number)
+    }
+
+    /// Evict and forget a reader after its obsolete file has been removed.
+    pub(crate) fn forget(&self, file_number: u64) {
+        let mut inner = self.inner.borrow_mut();
+        inner.evict(file_number);
+        inner.forget(file_number);
     }
 
     /// Returns the number of currently cached readers.
@@ -394,5 +453,22 @@ mod tests {
         let r2 = cache.get_reader(1).await.unwrap();
         assert_eq!(cache.len(), 1);
         assert!(!Rc::ptr_eq(&r1, &r2));
+    }
+
+    #[compio::test]
+    async fn tracks_pins_after_lru_eviction() {
+        let dir = test_dir("pins");
+        create_sst(&dir, 1).await;
+        create_sst(&dir, 2).await;
+
+        let cache = TableCache::new(dir.clone(), 1);
+        let reader = cache.get_reader(1).await.unwrap();
+        let _other = cache.get_reader(2).await.unwrap();
+
+        assert!(cache.is_pinned(1));
+        drop(reader);
+        assert!(!cache.is_pinned(1));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

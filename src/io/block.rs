@@ -109,8 +109,8 @@ impl BlockBuilder {
 
     /// Add an encoded key and value to the block.
     ///
-    /// The `key` is the full encoded InternalKey bytes (user_key + 8-byte
-    /// trailer). Keys MUST be added in ascending (bytewise) order.
+    /// The `key` is the full order-preserving [`crate::types::InternalKey`]
+    /// encoding. Keys MUST be added in ascending bytewise order.
     pub fn add(&mut self, key: &[u8], value: &[u8]) {
         let shared = if self.entries_since_restart >= self.restart_interval {
             // Start a new restart point.
@@ -428,15 +428,18 @@ fn shared_prefix_len(a: &[u8], b: &[u8]) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::types::{InternalKey, SequenceNumber, ValueType};
 
-    /// Helper: build a simple encoded key (simulates InternalKey encoding).
-    /// Format: user_key bytes + 8-byte LE trailer.
+    /// Build an order-preserving encoded internal key.
     fn make_key(user_key: &[u8], seq: u64) -> Vec<u8> {
-        let mut key = user_key.to_vec();
-        // Trailer: (seq << 8) | value_type=1 (Put)
-        let trailer = (seq << 8) | 1u64;
-        key.extend_from_slice(&trailer.to_le_bytes());
-        key
+        let key = InternalKey {
+            user_key: user_key.to_vec(),
+            sequence: SequenceNumber::new(seq),
+            value_type: ValueType::Put,
+        };
+        let mut encoded = Vec::new();
+        key.encode_to(&mut encoded);
+        encoded
     }
 
     #[test]
@@ -551,6 +554,58 @@ mod tests {
             count += 1;
         }
         assert_eq!(count, 20);
+    }
+
+    #[test]
+    fn block_iteration_and_seek_follow_internal_key_order() {
+        let mut keys = Vec::new();
+        for user_key in [
+            Vec::new(),
+            vec![0],
+            b"a".to_vec(),
+            b"a\0".to_vec(),
+            b"aa".to_vec(),
+            vec![0xFF],
+        ] {
+            for sequence in [1, 2, 255, SequenceNumber::MAX] {
+                for value_type in [ValueType::Put, ValueType::Delete] {
+                    keys.push(InternalKey {
+                        user_key: user_key.clone(),
+                        sequence: SequenceNumber::new(sequence),
+                        value_type,
+                    });
+                }
+            }
+        }
+        keys.push(keys[5].clone());
+        keys.sort();
+
+        let encoded: Vec<Vec<u8>> = keys
+            .iter()
+            .map(|key| {
+                let mut bytes = Vec::new();
+                key.encode_to(&mut bytes);
+                bytes
+            })
+            .collect();
+        let mut builder = BlockBuilder::with_restart_interval(3);
+        for key in &encoded {
+            builder.add(key, b"value");
+        }
+
+        let block = decode_block(Bytes::from(builder.finish())).unwrap();
+        let mut iter = BlockIter::new(&block);
+        let mut decoded = Vec::new();
+        while let Some((key, _)) = iter.next_entry() {
+            decoded.push(InternalKey::decode_from(&key).unwrap());
+        }
+        assert_eq!(decoded, keys);
+
+        for target in encoded.iter().step_by(5) {
+            iter.seek(target);
+            let (found, _) = iter.next_entry().unwrap();
+            assert_eq!(&found, target);
+        }
     }
 
     #[test]

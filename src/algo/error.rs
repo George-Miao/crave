@@ -6,6 +6,73 @@
 
 use snafu::Snafu;
 
+/// A configured resource whose limit was exceeded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Limit {
+    /// Bytes in one user key.
+    UserKeyBytes,
+    /// Bytes in one value.
+    ValueBytes,
+    /// Entries in one atomic write batch.
+    BatchEntries,
+    /// Encoded bytes in one atomic write batch.
+    BatchBytes,
+    /// Point-in-time snapshots held at once.
+    LiveSnapshots,
+    /// Database cursors held at once.
+    LiveCursors,
+    /// Bytes staged by one transaction.
+    TransactionStagedBytes,
+}
+
+impl std::fmt::Display for Limit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::UserKeyBytes => "user key bytes",
+            Self::ValueBytes => "value bytes",
+            Self::BatchEntries => "batch entries",
+            Self::BatchBytes => "batch bytes",
+            Self::LiveSnapshots => "live snapshots",
+            Self::LiveCursors => "live cursors",
+            Self::TransactionStagedBytes => "transaction staged bytes",
+        })
+    }
+}
+
+/// Runtime state of an open database handle.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Lifecycle {
+    /// Normal operations are accepted.
+    Open,
+    /// Shutdown has started and no new operations are accepted.
+    Closing,
+    /// Shutdown completed successfully.
+    Closed,
+    /// An I/O failure made the in-memory and durable state unsafe to use.
+    Poisoned(Poison),
+}
+
+/// The first I/O failure that poisoned a database handle.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Poison {
+    message: String,
+}
+
+impl Poison {
+    /// Preserve the failure text for later operations.
+    pub(crate) fn new(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+        }
+    }
+
+    /// Describe the failure that poisoned the database.
+    pub(crate) fn message(&self) -> &str {
+        &self.message
+    }
+}
+
 /// Errors from key/type decoding operations.
 #[derive(Debug, Clone, PartialEq, Eq, Snafu)]
 #[snafu(visibility(pub(crate)))]

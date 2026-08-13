@@ -11,13 +11,73 @@
 //! snapshot edit, and replays subsequent edits to reconstruct the current
 //! [`Version`].
 
-use std::{cmp::Reverse, path::Path};
+use std::{
+    cmp::Reverse,
+    fs::{File as LockFile, OpenOptions as LockOptions, TryLockError},
+    path::{Path, PathBuf},
+};
 
 use compio::{
     fs::{File, OpenOptions},
     io::AsyncWriteAtExt,
 };
 use snafu::Snafu;
+
+#[cfg(test)]
+pub(crate) mod fault {
+    use std::cell::Cell;
+
+    thread_local! {
+        static APPEND: Cell<bool> = const { Cell::new(false) };
+        static SYNC: Cell<bool> = const { Cell::new(false) };
+    }
+
+    /// Fail the next manifest append on this test thread.
+    pub(crate) fn fail_next_append() {
+        APPEND.with(|fail| fail.set(true));
+    }
+
+    /// Fail the next manifest sync on this test thread.
+    pub(crate) fn fail_next_sync() {
+        SYNC.with(|fail| fail.set(true));
+    }
+
+    pub(super) fn take_append() -> bool {
+        APPEND.with(|fail| fail.replace(false))
+    }
+
+    pub(super) fn take_sync() -> bool {
+        SYNC.with(|fail| fail.replace(false))
+    }
+}
+
+fn injected_append_failure() -> bool {
+    #[cfg(test)]
+    {
+        fault::take_append()
+    }
+    #[cfg(not(test))]
+    {
+        false
+    }
+}
+
+fn injected_sync_failure() -> bool {
+    #[cfg(test)]
+    {
+        fault::take_sync()
+    }
+    #[cfg(not(test))]
+    {
+        false
+    }
+}
+
+fn injected_io_error(operation: &'static str) -> ManifestError {
+    ManifestError::Io {
+        source: std::io::Error::other(format!("injected manifest {operation} failure")),
+    }
+}
 
 use crate::{
     sstable::SsTableMeta,
@@ -81,6 +141,13 @@ pub enum ManifestError {
         source: std::io::Error,
     },
 
+    /// Another process or handle owns the database directory.
+    #[snafu(display("database is already open: {}", path.display()))]
+    AlreadyOpen {
+        /// Database directory that is already owned.
+        path: PathBuf,
+    },
+
     /// Data corruption was detected.
     #[snafu(display("manifest corruption: {message}"))]
     Corruption {
@@ -98,6 +165,41 @@ pub enum ManifestError {
     /// No snapshot record found during recovery.
     #[snafu(display("no snapshot found in manifest"))]
     NoSnapshot,
+
+    /// The writer cannot be used because an earlier append or sync failed.
+    #[snafu(display("manifest writer is poisoned after an earlier I/O failure"))]
+    Poisoned,
+}
+
+/// Exclusive ownership of a database directory.
+///
+/// The persistent `LOCK` file is only an inode on which the operating system
+/// holds an advisory lock. Its presence alone does not imply ownership.
+#[derive(Debug)]
+pub(crate) struct StoreLock {
+    _file: LockFile,
+}
+
+impl StoreLock {
+    /// Acquire exclusive ownership of `path` until this value is dropped.
+    pub(crate) fn acquire(path: &Path) -> Result<Self, ManifestError> {
+        let lock_path = path.join("LOCK");
+        let file = LockOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(lock_path)
+            .map_err(|source| ManifestError::Io { source })?;
+
+        match file.try_lock() {
+            Ok(()) => Ok(Self { _file: file }),
+            Err(TryLockError::WouldBlock) => Err(ManifestError::AlreadyOpen {
+                path: path.to_path_buf(),
+            }),
+            Err(TryLockError::Error(source)) => Err(ManifestError::Io { source }),
+        }
+    }
 }
 
 /// A point-in-time snapshot of the database's SSTable layout.
@@ -470,6 +572,8 @@ pub struct ManifestWriter {
     file_offset: u64,
     /// Current offset within the current 32 KiB block.
     block_offset: usize,
+    /// Whether an append or sync failure made the file tail uncertain.
+    poisoned: bool,
 }
 
 impl std::fmt::Debug for ManifestWriter {
@@ -477,6 +581,7 @@ impl std::fmt::Debug for ManifestWriter {
         f.debug_struct("ManifestWriter")
             .field("file_offset", &self.file_offset)
             .field("block_offset", &self.block_offset)
+            .field("poisoned", &self.poisoned)
             .finish_non_exhaustive()
     }
 }
@@ -501,6 +606,7 @@ impl ManifestWriter {
             file,
             file_offset: 0,
             block_offset: 0,
+            poisoned: false,
         };
 
         let snapshot_edit = initial.to_snapshot_edit();
@@ -537,6 +643,7 @@ impl ManifestWriter {
             // File size modulo BLOCK_SIZE always fits in usize.
             #[allow(clippy::cast_possible_truncation)]
             block_offset: (file_size as usize) % BLOCK_SIZE,
+            poisoned: false,
         })
     }
 
@@ -548,8 +655,20 @@ impl ManifestWriter {
     ///
     /// Returns [`ManifestError::Io`] if the write fails.
     pub async fn add_edit(&mut self, edit: &VersionEdit) -> Result<(), ManifestError> {
+        if self.poisoned {
+            return Err(ManifestError::Poisoned);
+        }
+        if injected_append_failure() {
+            self.poisoned = true;
+            return Err(injected_io_error("append"));
+        }
+
         let payload = edit.encode();
-        self.emit_record(&payload).await
+        if let Err(error) = self.emit_record(&payload).await {
+            self.poisoned = true;
+            return Err(error);
+        }
+        Ok(())
     }
 
     /// Compact the manifest by appending a full snapshot of the current
@@ -579,11 +698,20 @@ impl ManifestWriter {
     /// # Errors
     ///
     /// Returns [`ManifestError::Io`] if the sync fails.
-    pub async fn sync(&self) -> Result<(), ManifestError> {
-        self.file
-            .sync_data()
-            .await
-            .map_err(|e| ManifestError::Io { source: e })
+    pub async fn sync(&mut self) -> Result<(), ManifestError> {
+        if self.poisoned {
+            return Err(ManifestError::Poisoned);
+        }
+        if injected_sync_failure() {
+            self.poisoned = true;
+            return Err(injected_io_error("sync"));
+        }
+
+        if let Err(source) = self.file.sync_data().await {
+            self.poisoned = true;
+            return Err(ManifestError::Io { source });
+        }
+        Ok(())
     }
 
     /// Write a payload as one or more physical records, fragmenting across
@@ -993,7 +1121,7 @@ mod tests {
         version.next_file_number = 2;
         version.log_number = 1;
 
-        let writer = ManifestWriter::create(&path, &version).await.unwrap();
+        let mut writer = ManifestWriter::create(&path, &version).await.unwrap();
         writer.sync().await.unwrap();
         drop(writer);
 
@@ -1118,5 +1246,37 @@ mod tests {
         data.extend_from_slice(&[0u8; 4]);
         let result = VersionEdit::decode(&data);
         assert!(result.is_err());
+    }
+
+    #[compio::test]
+    async fn append_failure_poisons_manifest_writer() {
+        let dir = test_dir("append_failure");
+        let path = dir.join("MANIFEST");
+        let version = Version::new(DEFAULT_MAX_LEVELS);
+        let mut writer = ManifestWriter::create(&path, &version).await.unwrap();
+
+        fault::fail_next_append();
+        let error = writer.add_edit(&VersionEdit::default()).await.unwrap_err();
+        assert!(matches!(error, ManifestError::Io { .. }));
+        let error = writer.add_edit(&VersionEdit::default()).await.unwrap_err();
+        assert!(matches!(error, ManifestError::Poisoned));
+
+        cleanup(&dir);
+    }
+
+    #[compio::test]
+    async fn sync_failure_poisons_manifest_writer() {
+        let dir = test_dir("sync_failure");
+        let path = dir.join("MANIFEST");
+        let version = Version::new(DEFAULT_MAX_LEVELS);
+        let mut writer = ManifestWriter::create(&path, &version).await.unwrap();
+
+        fault::fail_next_sync();
+        let error = writer.sync().await.unwrap_err();
+        assert!(matches!(error, ManifestError::Io { .. }));
+        let error = writer.sync().await.unwrap_err();
+        assert!(matches!(error, ManifestError::Poisoned));
+
+        cleanup(&dir);
     }
 }

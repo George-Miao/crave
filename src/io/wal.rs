@@ -22,6 +22,13 @@
 //!   - `key` (key_len bytes)
 //!   - `val_len` (4 bytes LE): value length
 //!   - `value` (val_len bytes)
+//!
+//! # Recovery
+//!
+//! Recovery ignores an incomplete final physical record and any unfinished
+//! fragmented logical record that contains it. Such a tail was never
+//! acknowledged as durable. Every complete physical record is checksum
+//! verified, including the final one, and checksum corruption is rejected.
 
 use std::path::Path;
 
@@ -31,10 +38,80 @@ use compio::{
 };
 use snafu::Snafu;
 
-use crate::types::{Entry, InternalKey, SequenceNumber, ValueType};
+use crate::{
+    error::Limit,
+    types::{Entry, InternalKey, SequenceNumber, ValueType},
+};
+
+#[cfg(test)]
+pub(crate) mod fault {
+    use std::{cell::Cell, io::ErrorKind};
+
+    thread_local! {
+        static APPEND: Cell<Option<ErrorKind>> = const { Cell::new(None) };
+        static SYNC: Cell<Option<ErrorKind>> = const { Cell::new(None) };
+    }
+
+    /// Fail the next WAL append on this test thread.
+    pub(crate) fn fail_next_append() {
+        fail_next_append_with(ErrorKind::Other);
+    }
+
+    /// Fail the next WAL append with `kind` on this test thread.
+    pub(crate) fn fail_next_append_with(kind: ErrorKind) {
+        APPEND.with(|fail| fail.set(Some(kind)));
+    }
+
+    /// Fail the next WAL sync on this test thread.
+    pub(crate) fn fail_next_sync() {
+        fail_next_sync_with(ErrorKind::Other);
+    }
+
+    /// Fail the next WAL sync with `kind` on this test thread.
+    pub(crate) fn fail_next_sync_with(kind: ErrorKind) {
+        SYNC.with(|fail| fail.set(Some(kind)));
+    }
+
+    pub(super) fn take_append() -> Option<ErrorKind> {
+        APPEND.with(|fail| fail.take())
+    }
+
+    pub(super) fn take_sync() -> Option<ErrorKind> {
+        SYNC.with(|fail| fail.take())
+    }
+}
+
+fn injected_append_failure() -> Option<std::io::ErrorKind> {
+    #[cfg(test)]
+    {
+        fault::take_append()
+    }
+    #[cfg(not(test))]
+    {
+        None
+    }
+}
+
+fn injected_sync_failure() -> Option<std::io::ErrorKind> {
+    #[cfg(test)]
+    {
+        fault::take_sync()
+    }
+    #[cfg(not(test))]
+    {
+        None
+    }
+}
+
+fn injected_io_error(operation: &'static str, kind: std::io::ErrorKind) -> WalError {
+    WalError::Io {
+        source: std::io::Error::new(kind, format!("injected WAL {operation} failure")),
+    }
+}
 
 /// WAL block size (32 KiB).
 const BLOCK_SIZE: usize = 32 * 1024;
+const BLOCK_SIZE_U64: u64 = 32 * 1024;
 
 /// Record header size: CRC32(4) + Length(2) + Type(1) = 7 bytes.
 const HEADER_SIZE: usize = 7;
@@ -58,6 +135,15 @@ impl RecordType {
             3 => Some(Self::Middle),
             4 => Some(Self::Last),
             _ => None,
+        }
+    }
+
+    fn to_u8(self) -> u8 {
+        match self {
+            Self::Full => 1,
+            Self::First => 2,
+            Self::Middle => 3,
+            Self::Last => 4,
         }
     }
 }
@@ -85,12 +171,38 @@ pub enum WalError {
         actual: u32,
     },
 
-    /// Record is corrupted or truncated.
+    /// A complete record is structurally corrupted.
     #[snafu(display("WAL corruption: {message}"))]
     Corruption {
         /// Description of the corruption.
         message: String,
     },
+
+    /// An encoded byte length exceeds the persisted format limit.
+    #[snafu(display("{resource} has size {actual}, format limit is {limit}"))]
+    InvalidSize {
+        /// The resource whose byte size is invalid.
+        resource: Limit,
+        /// The supplied size.
+        actual: usize,
+        /// The maximum representable size.
+        limit: usize,
+    },
+
+    /// A counted resource exceeds the persisted format limit.
+    #[snafu(display("{resource} count is {actual}, format limit is {limit}"))]
+    ResourceExhausted {
+        /// The resource whose count was exhausted.
+        resource: Limit,
+        /// The supplied count.
+        actual: usize,
+        /// The maximum representable count.
+        limit: usize,
+    },
+
+    /// The writer cannot be used because an earlier append or sync failed.
+    #[snafu(display("WAL writer is poisoned after an earlier I/O failure"))]
+    Poisoned,
 }
 
 /// An entry to be written to the WAL.
@@ -123,6 +235,8 @@ pub struct WalWriter {
     file_offset: u64,
     /// Current offset within the current 32 KiB block.
     block_offset: usize,
+    /// Whether an append or sync failure made the file tail uncertain.
+    poisoned: bool,
 }
 
 impl std::fmt::Debug for WalWriter {
@@ -130,6 +244,7 @@ impl std::fmt::Debug for WalWriter {
         f.debug_struct("WalWriter")
             .field("file_offset", &self.file_offset)
             .field("block_offset", &self.block_offset)
+            .field("poisoned", &self.poisoned)
             .finish_non_exhaustive()
     }
 }
@@ -154,6 +269,7 @@ impl WalWriter {
             file,
             file_offset: 0,
             block_offset: 0,
+            poisoned: false,
         })
     }
 
@@ -170,8 +286,20 @@ impl WalWriter {
         seq: SequenceNumber,
         entries: &[WalEntry],
     ) -> Result<(), WalError> {
-        let payload = encode_batch_payload(seq, entries);
-        self.emit_record(&payload).await
+        if self.poisoned {
+            return Err(WalError::Poisoned);
+        }
+        if let Some(kind) = injected_append_failure() {
+            self.poisoned = true;
+            return Err(injected_io_error("append", kind));
+        }
+
+        let payload = encode_batch_payload(seq, entries)?;
+        if let Err(error) = self.emit_record(&payload).await {
+            self.poisoned = true;
+            return Err(error);
+        }
+        Ok(())
     }
 
     /// Sync WAL data to disk (fdatasync).
@@ -179,11 +307,43 @@ impl WalWriter {
     /// # Errors
     ///
     /// Returns [`WalError::Io`] if the sync fails.
-    pub async fn sync(&self) -> Result<(), WalError> {
+    pub async fn sync(&mut self) -> Result<(), WalError> {
+        if self.poisoned {
+            return Err(WalError::Poisoned);
+        }
+        if let Some(kind) = injected_sync_failure() {
+            self.poisoned = true;
+            return Err(injected_io_error("sync", kind));
+        }
+
+        if let Err(source) = self.file.sync_data().await {
+            self.poisoned = true;
+            return Err(WalError::Io { source });
+        }
+        Ok(())
+    }
+
+    /// Return the file boundary before an append that may need to be discarded.
+    pub(crate) const fn checkpoint(&self) -> u64 {
+        self.file_offset
+    }
+
+    /// Remove an unacknowledged tail while retaining the poisoned state.
+    pub(crate) async fn discard_after(&mut self, checkpoint: u64) -> Result<(), WalError> {
+        self.file
+            .set_len(checkpoint)
+            .await
+            .map_err(|source| WalError::Io { source })?;
         self.file
             .sync_data()
             .await
-            .map_err(|e| WalError::Io { source: e })
+            .map_err(|source| WalError::Io { source })?;
+        self.file_offset = checkpoint;
+        self.block_offset =
+            usize::try_from(checkpoint % BLOCK_SIZE_U64).map_err(|_| WalError::Corruption {
+                message: "WAL block offset does not fit usize".to_string(),
+            })?;
+        Ok(())
     }
 
     /// Write a payload as one or more physical records, fragmenting across
@@ -234,20 +394,35 @@ impl WalWriter {
 
     /// Write raw bytes at the current file offset and advance positions.
     async fn write_bytes(&mut self, data: &[u8]) -> Result<(), WalError> {
+        let len = data.len();
+        let len_u64 = u64::try_from(len).map_err(|_| WalError::InvalidSize {
+            resource: Limit::BatchBytes,
+            actual: len,
+            limit: usize::MAX,
+        })?;
+        let next_file_offset =
+            self.file_offset
+                .checked_add(len_u64)
+                .ok_or(WalError::InvalidSize {
+                    resource: Limit::BatchBytes,
+                    actual: len,
+                    limit: usize::try_from(u64::MAX - self.file_offset).unwrap_or(usize::MAX),
+                })?;
+        let next_block_offset =
+            self.block_offset
+                .checked_add(len)
+                .ok_or(WalError::InvalidSize {
+                    resource: Limit::BatchBytes,
+                    actual: len,
+                    limit: usize::MAX - self.block_offset,
+                })?;
+
         let buf = data.to_vec();
-        let len = buf.len();
-        let pos = self.file_offset;
+        let result = self.file.write_all_at(buf, self.file_offset).await;
+        result.0.map_err(|source| WalError::Io { source })?;
 
-        let result = self.file.write_all_at(buf, pos).await;
-        result.0.map_err(|e| WalError::Io { source: e })?;
-
-        self.file_offset += len as u64;
-        self.block_offset += len;
-        // Normalize block_offset modulo BLOCK_SIZE.
-        if self.block_offset >= BLOCK_SIZE {
-            self.block_offset %= BLOCK_SIZE;
-        }
-
+        self.file_offset = next_file_offset;
+        self.block_offset = next_block_offset % BLOCK_SIZE;
         Ok(())
     }
 }
@@ -281,9 +456,14 @@ impl WalReader {
     /// Entries are returned in file order with sequence numbers assigned as
     /// `[seq, seq + count)` for each batch.
     ///
+    /// A truncated final physical record is treated as an unacknowledged torn
+    /// tail. Complete records, including the last complete record, are always
+    /// checksum verified.
+    ///
     /// # Errors
     ///
-    /// Returns [`WalError`] on CRC mismatch, corruption, or malformed data.
+    /// Returns [`WalError`] on checksum mismatch, corruption in a complete
+    /// record, or malformed data in a complete logical batch.
     pub fn read_all(&self) -> Result<Vec<Entry>, WalError> {
         let payloads = self.read_payloads()?;
         let mut entries = Vec::new();
@@ -313,14 +493,16 @@ impl WalReader {
                 continue;
             }
 
-            // Check if there's enough data for a header.
+            // An incomplete final header is an unacknowledged torn tail. Any
+            // fragments for that logical batch are discarded.
             if offset + HEADER_SIZE > self.data.len() {
+                current_payload = None;
                 break;
             }
 
             let header = &self.data[offset..offset + HEADER_SIZE];
             let stored_crc = u32::from_le_bytes([header[0], header[1], header[2], header[3]]);
-            let length = u16::from_le_bytes([header[4], header[5]]) as usize;
+            let length = usize::from(u16::from_le_bytes([header[4], header[5]]));
             let type_byte = header[6];
 
             // A zero-length record with zero type at a block boundary is
@@ -331,21 +513,18 @@ impl WalReader {
                 continue;
             }
 
+            // A final physical record whose declared payload extends beyond
+            // EOF is an unacknowledged torn tail. Earlier complete batches
+            // remain recoverable, but no fragment of this batch is exposed.
+            if offset + HEADER_SIZE + length > self.data.len() {
+                current_payload = None;
+                break;
+            }
+
             let record_type =
                 RecordType::from_u8(type_byte).ok_or_else(|| WalError::Corruption {
                     message: format!("invalid record type {type_byte} at offset {offset}"),
                 })?;
-
-            // Verify we have enough data for the payload.
-            if offset + HEADER_SIZE + length > self.data.len() {
-                return Err(WalError::Corruption {
-                    message: format!(
-                        "truncated record at offset {offset}: need {} bytes but only {} available",
-                        HEADER_SIZE + length,
-                        self.data.len() - offset
-                    ),
-                });
-            }
 
             let payload_slice = &self.data[offset + HEADER_SIZE..offset + HEADER_SIZE + length];
 
@@ -406,42 +585,85 @@ impl WalReader {
             offset += HEADER_SIZE + length;
         }
 
-        if current_payload.is_some() {
-            return Err(WalError::Corruption {
-                message: "incomplete fragmented record at end of file".to_string(),
-            });
-        }
+        // A complete First/Middle fragment without a final Last is also a torn
+        // tail. The logical batch is not published until Last is present.
+        drop(current_payload);
 
         Ok(payloads)
     }
 }
 
 /// Encode a batch of entries into the WAL payload format.
-fn encode_batch_payload(seq: SequenceNumber, entries: &[WalEntry]) -> Vec<u8> {
-    // Pre-calculate size for efficiency.
-    let mut size = 8 + 4; // seq + count
+fn encode_batch_payload(seq: SequenceNumber, entries: &[WalEntry]) -> Result<Vec<u8>, WalError> {
+    let wal_limit = usize::try_from(u32::MAX).unwrap_or(usize::MAX);
+    let count = u32::try_from(entries.len()).map_err(|_| WalError::ResourceExhausted {
+        resource: Limit::BatchEntries,
+        actual: entries.len(),
+        limit: wal_limit,
+    })?;
+
+    // Validate every persisted length and the full payload before allocating.
+    let mut size = 12usize;
     for entry in entries {
-        size += 1 + 4 + entry.user_key.len() + 4 + entry.value.len();
+        u32::try_from(entry.user_key.len()).map_err(|_| WalError::InvalidSize {
+            resource: Limit::UserKeyBytes,
+            actual: entry.user_key.len(),
+            limit: wal_limit,
+        })?;
+        u32::try_from(entry.value.len()).map_err(|_| WalError::InvalidSize {
+            resource: Limit::ValueBytes,
+            actual: entry.value.len(),
+            limit: wal_limit,
+        })?;
+        size = size
+            .checked_add(9)
+            .and_then(|len| len.checked_add(entry.user_key.len()))
+            .and_then(|len| len.checked_add(entry.value.len()))
+            .ok_or(WalError::InvalidSize {
+                resource: Limit::BatchBytes,
+                actual: usize::MAX,
+                limit: usize::MAX,
+            })?;
+    }
+    let allocation_limit = usize::try_from(isize::MAX).unwrap_or(usize::MAX);
+    if size > allocation_limit {
+        return Err(WalError::InvalidSize {
+            resource: Limit::BatchBytes,
+            actual: size,
+            limit: allocation_limit,
+        });
     }
 
-    let mut buf = Vec::with_capacity(size);
+    let mut buf = Vec::new();
+    buf.try_reserve_exact(size)
+        .map_err(|_| WalError::ResourceExhausted {
+            resource: Limit::BatchBytes,
+            actual: size,
+            limit: allocation_limit,
+        })?;
     buf.extend_from_slice(&seq.get().to_le_bytes());
-    // Entry count is bounded by batch size which fits in u32.
-    #[allow(clippy::cast_possible_truncation)]
-    buf.extend_from_slice(&(entries.len() as u32).to_le_bytes());
+    buf.extend_from_slice(&count.to_le_bytes());
 
     for entry in entries {
-        buf.push(entry.value_type as u8);
-        // Key and value lengths are bounded by the memtable size, fitting in u32.
-        #[allow(clippy::cast_possible_truncation)]
-        buf.extend_from_slice(&(entry.user_key.len() as u32).to_le_bytes());
+        let key_len = u32::try_from(entry.user_key.len()).map_err(|_| WalError::InvalidSize {
+            resource: Limit::UserKeyBytes,
+            actual: entry.user_key.len(),
+            limit: wal_limit,
+        })?;
+        let value_len = u32::try_from(entry.value.len()).map_err(|_| WalError::InvalidSize {
+            resource: Limit::ValueBytes,
+            actual: entry.value.len(),
+            limit: wal_limit,
+        })?;
+
+        buf.push(entry.value_type.to_u8());
+        buf.extend_from_slice(&key_len.to_le_bytes());
         buf.extend_from_slice(&entry.user_key);
-        #[allow(clippy::cast_possible_truncation)]
-        buf.extend_from_slice(&(entry.value.len() as u32).to_le_bytes());
+        buf.extend_from_slice(&value_len.to_le_bytes());
         buf.extend_from_slice(&entry.value);
     }
 
-    buf
+    Ok(buf)
 }
 
 /// Decode a batch payload into a vector of [`Entry`] with assigned sequence
@@ -457,7 +679,36 @@ fn decode_batch_payload(data: &[u8]) -> Result<Vec<Entry>, WalError> {
     }
 
     let seq_raw = u64::from_le_bytes(data[0..8].try_into().expect("8 bytes"));
-    let count = u32::from_le_bytes(data[8..12].try_into().expect("4 bytes")) as usize;
+    if seq_raw == 0 || seq_raw > SequenceNumber::MAX {
+        return Err(WalError::Corruption {
+            message: format!("invalid batch base sequence {seq_raw}"),
+        });
+    }
+    let count_raw = u32::from_le_bytes(data[8..12].try_into().expect("4 bytes"));
+    let count = usize::try_from(count_raw).map_err(|_| WalError::Corruption {
+        message: format!("batch entry count {count_raw} does not fit in memory"),
+    })?;
+    let maximum_encoded_count = (data.len() - 12) / 9;
+    if count > maximum_encoded_count {
+        return Err(WalError::Corruption {
+            message: format!(
+                "batch entry count {count} exceeds payload capacity {maximum_encoded_count}"
+            ),
+        });
+    }
+    if count > 0 {
+        let sequence_offset = u64::from(count_raw) - 1;
+        if seq_raw
+            .checked_add(sequence_offset)
+            .is_none_or(|last| last > SequenceNumber::MAX)
+        {
+            return Err(WalError::Corruption {
+                message: format!(
+                    "batch sequence range starting at {seq_raw} with {count} entries overflows"
+                ),
+            });
+        }
+    }
 
     let mut entries = Vec::with_capacity(count);
     let mut offset = 12;
@@ -482,8 +733,10 @@ fn decode_batch_payload(data: &[u8]) -> Result<Vec<Entry>, WalError> {
                 message: format!("truncated key_len for entry {i} at offset {offset}"),
             });
         }
-        let key_len =
-            u32::from_le_bytes(data[offset..offset + 4].try_into().expect("4 bytes")) as usize;
+        let key_len_raw = u32::from_le_bytes(data[offset..offset + 4].try_into().expect("4 bytes"));
+        let key_len = usize::try_from(key_len_raw).map_err(|_| WalError::Corruption {
+            message: format!("key length {key_len_raw} does not fit in memory"),
+        })?;
         offset += 4;
 
         // key
@@ -501,8 +754,10 @@ fn decode_batch_payload(data: &[u8]) -> Result<Vec<Entry>, WalError> {
                 message: format!("truncated val_len for entry {i} at offset {offset}"),
             });
         }
-        let val_len =
-            u32::from_le_bytes(data[offset..offset + 4].try_into().expect("4 bytes")) as usize;
+        let val_len_raw = u32::from_le_bytes(data[offset..offset + 4].try_into().expect("4 bytes"));
+        let val_len = usize::try_from(val_len_raw).map_err(|_| WalError::Corruption {
+            message: format!("value length {val_len_raw} does not fit in memory"),
+        })?;
         offset += 4;
 
         // value
@@ -514,8 +769,11 @@ fn decode_batch_payload(data: &[u8]) -> Result<Vec<Entry>, WalError> {
         let value = data[offset..offset + val_len].to_vec();
         offset += val_len;
 
-        // Assign sequence number: seq + i
-        let entry_seq = seq_raw + i as u64;
+        // The complete sequence range was checked before allocation.
+        let entry_seq = seq_raw
+            + u64::from(u32::try_from(i).map_err(|_| WalError::Corruption {
+                message: format!("entry index {i} exceeds the WAL count format"),
+            })?);
         let sequence = SequenceNumber::new(entry_seq);
 
         entries.push(Entry {
@@ -528,6 +786,12 @@ fn decode_batch_payload(data: &[u8]) -> Result<Vec<Entry>, WalError> {
         });
     }
 
+    if offset != data.len() {
+        return Err(WalError::Corruption {
+            message: format!("batch payload has {} trailing bytes", data.len() - offset),
+        });
+    }
+
     Ok(entries)
 }
 
@@ -535,10 +799,11 @@ fn decode_batch_payload(data: &[u8]) -> Result<Vec<Entry>, WalError> {
 ///
 /// Returns the header bytes: CRC32(4 LE) + length(2 LE) + type(1).
 fn encode_record_header(record_type: RecordType, payload: &[u8]) -> [u8; HEADER_SIZE] {
-    let type_byte = record_type as u8;
-    // Payload length is bounded by BLOCK_SIZE (32 KiB) which fits in u16.
-    #[allow(clippy::cast_possible_truncation)]
-    let length = payload.len() as u16;
+    let type_byte = record_type.to_u8();
+    let length = match u16::try_from(payload.len()) {
+        Ok(length) => length,
+        Err(_) => unreachable!("WAL fragments are smaller than one 32 KiB block"),
+    };
 
     // CRC covers type byte + payload.
     let mut hasher = crc32fast::Hasher::new();
@@ -794,7 +1059,8 @@ mod tests {
                 user_key: b"key".to_vec(),
                 value: b"val".to_vec(),
             }],
-        );
+        )
+        .unwrap();
 
         let header = encode_record_header(RecordType::Full, &payload);
         let mut data = Vec::new();
@@ -831,7 +1097,7 @@ mod tests {
             },
         ];
 
-        let payload = encode_batch_payload(SequenceNumber::new(10), &entries);
+        let payload = encode_batch_payload(SequenceNumber::new(10), &entries).unwrap();
         let decoded = decode_batch_payload(&payload).unwrap();
 
         assert_eq!(decoded.len(), 2);
@@ -880,6 +1146,161 @@ mod tests {
         assert_eq!(recovered.len(), 2);
         assert_eq!(recovered[0].key.user_key, b"key1");
         assert_eq!(recovered[1].key.user_key, b"key2");
+
+        cleanup(&dir);
+    }
+
+    #[test]
+    fn truncated_final_record_discards_only_its_batch() {
+        let first = encode_batch_payload(
+            SequenceNumber::new(1),
+            &[WalEntry {
+                value_type: ValueType::Put,
+                user_key: b"first".to_vec(),
+                value: b"durable".to_vec(),
+            }],
+        )
+        .unwrap();
+        let second = encode_batch_payload(
+            SequenceNumber::new(2),
+            &[
+                WalEntry {
+                    value_type: ValueType::Put,
+                    user_key: b"second".to_vec(),
+                    value: b"torn".to_vec(),
+                },
+                WalEntry {
+                    value_type: ValueType::Put,
+                    user_key: b"third".to_vec(),
+                    value: b"also torn".to_vec(),
+                },
+            ],
+        )
+        .unwrap();
+
+        let mut data = Vec::new();
+        data.extend_from_slice(&encode_record_header(RecordType::Full, &first));
+        data.extend_from_slice(&first);
+        data.extend_from_slice(&encode_record_header(RecordType::Full, &second));
+        data.extend_from_slice(&second[..second.len() - 1]);
+
+        let recovered = WalReader { data }.read_all().unwrap();
+        assert_eq!(recovered.len(), 1);
+        assert_eq!(recovered[0].key.user_key, b"first");
+    }
+
+    #[test]
+    fn truncated_final_header_discards_only_its_batch() {
+        let payload = encode_batch_payload(
+            SequenceNumber::new(1),
+            &[WalEntry {
+                value_type: ValueType::Put,
+                user_key: b"first".to_vec(),
+                value: b"durable".to_vec(),
+            }],
+        )
+        .unwrap();
+        let mut data = Vec::new();
+        data.extend_from_slice(&encode_record_header(RecordType::Full, &payload));
+        data.extend_from_slice(&payload);
+        data.extend_from_slice(&[1, 2, 3]);
+
+        let recovered = WalReader { data }.read_all().unwrap();
+        assert_eq!(recovered.len(), 1);
+        assert_eq!(recovered[0].key.user_key, b"first");
+    }
+
+    #[compio::test]
+    async fn append_failure_poisons_wal_writer() {
+        let dir = test_dir("append_failure");
+        let path = dir.join("test.wal");
+        let mut writer = WalWriter::create(&path).await.unwrap();
+        let entries = [WalEntry {
+            value_type: ValueType::Put,
+            user_key: b"key".to_vec(),
+            value: b"value".to_vec(),
+        }];
+
+        fault::fail_next_append();
+        let error = writer
+            .append(SequenceNumber::new(1), &entries)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            WalError::Io { source } if source.kind() == std::io::ErrorKind::Other
+        ));
+        let error = writer
+            .append(SequenceNumber::new(1), &entries)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, WalError::Poisoned));
+
+        cleanup(&dir);
+    }
+
+    #[compio::test]
+    async fn sync_failure_poisons_wal_writer() {
+        let dir = test_dir("sync_failure");
+        let path = dir.join("test.wal");
+        let mut writer = WalWriter::create(&path).await.unwrap();
+
+        fault::fail_next_sync();
+        let error = writer.sync().await.unwrap_err();
+        assert!(matches!(
+            error,
+            WalError::Io { source } if source.kind() == std::io::ErrorKind::Other
+        ));
+        let error = writer.sync().await.unwrap_err();
+        assert!(matches!(error, WalError::Poisoned));
+
+        cleanup(&dir);
+    }
+
+    #[compio::test]
+    async fn reopen_ignores_truncated_final_batch() {
+        let dir = test_dir("truncated_reopen");
+        let path = dir.join("test.wal");
+        let mut writer = WalWriter::create(&path).await.unwrap();
+        writer
+            .append(
+                SequenceNumber::new(1),
+                &[WalEntry {
+                    value_type: ValueType::Put,
+                    user_key: b"first".to_vec(),
+                    value: b"durable".to_vec(),
+                }],
+            )
+            .await
+            .unwrap();
+        writer.sync().await.unwrap();
+        writer
+            .append(
+                SequenceNumber::new(2),
+                &[
+                    WalEntry {
+                        value_type: ValueType::Put,
+                        user_key: b"second".to_vec(),
+                        value: b"torn".to_vec(),
+                    },
+                    WalEntry {
+                        value_type: ValueType::Put,
+                        user_key: b"third".to_vec(),
+                        value: b"also torn".to_vec(),
+                    },
+                ],
+            )
+            .await
+            .unwrap();
+        drop(writer);
+
+        let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        let len = file.metadata().unwrap().len();
+        file.set_len(len - 1).unwrap();
+
+        let recovered = WalReader::open(&path).await.unwrap().read_all().unwrap();
+        assert_eq!(recovered.len(), 1);
+        assert_eq!(recovered[0].key.user_key, b"first");
 
         cleanup(&dir);
     }
