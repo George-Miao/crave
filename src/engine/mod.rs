@@ -9,3 +9,4 @@ pub(crate) mod iter;
 pub(crate) mod merge_iter;
 pub(crate) mod snapshot;
 pub(crate) mod table_cache;
+pub(crate) mod transaction;

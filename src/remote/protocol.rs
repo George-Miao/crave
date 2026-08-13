@@ -1,13 +1,13 @@
 //! Wire protocol types and codec for the CraveDB binary protocol.
 //!
-//! This module defines the frame format, opcodes, and payload structures
-//! for CraveDB's binary protocol. All types use [`deku`] for serialization
-//! and deserialization with big-endian byte order.
+//! This module defines the frame format, opcodes, and payload structures with
+//! big-endian byte order. Version 2 adds typed document operations while
+//! retaining the original key-value frame layout.
 
 use deku::prelude::*;
 
-/// Protocol version for v1.
-pub const PROTOCOL_VERSION: u8 = 0x01;
+/// Current frame protocol version.
+pub const PROTOCOL_VERSION: u8 = 0x02;
 
 /// Header size in bytes.
 pub const HEADER_SIZE: usize = 16;
@@ -29,6 +29,18 @@ pub mod capability {
     pub const SNAPSHOT: u32 = 1 << 1;
     /// Server supports pipelined requests.
     pub const PIPELINE: u32 = 1 << 2;
+    /// Server supports typed document commands.
+    pub const DOCUMENT: u32 = 1 << 3;
+    /// Server supports explicit document transactions.
+    pub const TRANSACTIONS: u32 = 1 << 4;
+    /// Server supports bounded document cursors.
+    pub const CURSORS: u32 = 1 << 5;
+    /// Server supports cancellation of active document requests.
+    pub const CANCELLATION: u32 = 1 << 6;
+    /// Server enforces request timeouts.
+    pub const TIMEOUTS: u32 = 1 << 7;
+    /// Server returns typed structured error payloads.
+    pub const STRUCTURED_ERRORS: u32 = 1 << 8;
 }
 
 /// Header flag constants.
@@ -70,31 +82,47 @@ pub enum Magic {
 #[repr(u8)]
 pub enum Opcode {
     /// Fetch value for a key.
-    Get           = 0x01,
+    Get                 = 0x01,
     /// Insert or update a key-value pair.
-    Put           = 0x02,
+    Put                 = 0x02,
     /// Delete (tombstone) a key.
-    Delete        = 0x03,
+    Delete              = 0x03,
     /// Atomic batch of puts and deletes.
-    WriteBatch    = 0x04,
+    WriteBatch          = 0x04,
     /// Open an iterator over a key range.
-    Scan          = 0x05,
+    Scan                = 0x05,
     /// Fetch next entries from an open iterator.
-    ScanNext      = 0x06,
+    ScanNext            = 0x06,
     /// Close a server-side iterator.
-    ScanClose     = 0x07,
+    ScanClose           = 0x07,
     /// Create a snapshot.
-    SnapshotOpen  = 0x08,
+    SnapshotOpen        = 0x08,
     /// Release a snapshot.
-    SnapshotClose = 0x09,
+    SnapshotClose       = 0x09,
     /// Force memtable flush.
-    Flush         = 0x0A,
+    Flush               = 0x0A,
     /// Keepalive / latency probe.
-    Ping          = 0x0B,
+    Ping                = 0x0B,
     /// Connection handshake.
-    Hello         = 0x0C,
+    Hello               = 0x0C,
     /// Graceful connection shutdown.
-    Close         = 0x0D,
+    Close               = 0x0D,
+    /// Executes one typed document command.
+    DocumentCommand     = 0x20,
+    /// Begins an explicit document transaction.
+    TransactionBegin    = 0x21,
+    /// Commits the active document transaction.
+    TransactionCommit   = 0x22,
+    /// Rolls back the active document transaction.
+    TransactionRollback = 0x23,
+    /// Opens a bounded document cursor.
+    CursorOpen          = 0x24,
+    /// Fetches the next batch from a document cursor.
+    CursorNext          = 0x25,
+    /// Closes a document cursor.
+    CursorClose         = 0x26,
+    /// Cancels one active request by request identifier.
+    Cancel              = 0x27,
 }
 
 /// Response status code.
@@ -108,19 +136,31 @@ pub enum Opcode {
 #[repr(u8)]
 pub enum Status {
     /// Success.
-    Ok              = 0x00,
+    Ok                 = 0x00,
     /// Key does not exist.
-    NotFound        = 0x01,
+    NotFound           = 0x01,
     /// Malformed request.
-    InvalidArgument = 0x02,
+    InvalidArgument    = 0x02,
     /// Database corruption detected.
-    Corruption      = 0x03,
+    Corruption         = 0x03,
     /// I/O failure.
-    IoError         = 0x04,
+    IoError            = 0x04,
     /// Database is shutting down.
-    Closed          = 0x05,
+    Closed             = 0x05,
     /// Internal server error (body contains UTF-8 message).
-    ServerError     = 0x06,
+    ServerError        = 0x06,
+    /// The peer requested an unsupported protocol or payload version.
+    UnsupportedVersion = 0x07,
+    /// A transaction or uniqueness condition conflicted.
+    Conflict           = 0x08,
+    /// A configured resource bound was exceeded.
+    ResourceExhausted  = 0x09,
+    /// The request is not valid in the current session state.
+    InvalidState       = 0x0A,
+    /// The request exceeded its execution deadline.
+    Timeout            = 0x0B,
+    /// The request was cancelled before completion.
+    Cancelled          = 0x0C,
 }
 
 /// Fixed 16-byte frame header.
@@ -403,6 +443,31 @@ mod tests {
         let ((_rest, _offset), resp_decoded) =
             HelloResponse::from_bytes((&resp_bytes, 0)).expect("deserialize hello response");
         assert_eq!(resp, resp_decoded);
+    }
+
+    #[test]
+    fn document_v2_assignments_are_stable() {
+        assert_eq!(PROTOCOL_VERSION, 2);
+        assert_eq!(Opcode::DocumentCommand as u8, 0x20);
+        assert_eq!(Opcode::TransactionBegin as u8, 0x21);
+        assert_eq!(Opcode::TransactionCommit as u8, 0x22);
+        assert_eq!(Opcode::TransactionRollback as u8, 0x23);
+        assert_eq!(Opcode::CursorOpen as u8, 0x24);
+        assert_eq!(Opcode::CursorNext as u8, 0x25);
+        assert_eq!(Opcode::CursorClose as u8, 0x26);
+        assert_eq!(Opcode::Cancel as u8, 0x27);
+        assert_eq!(Status::UnsupportedVersion as u8, 0x07);
+        assert_eq!(Status::Conflict as u8, 0x08);
+        assert_eq!(Status::ResourceExhausted as u8, 0x09);
+        assert_eq!(Status::InvalidState as u8, 0x0A);
+        assert_eq!(Status::Timeout as u8, 0x0B);
+        assert_eq!(Status::Cancelled as u8, 0x0C);
+        assert_eq!(capability::DOCUMENT, 1 << 3);
+        assert_eq!(capability::TRANSACTIONS, 1 << 4);
+        assert_eq!(capability::CURSORS, 1 << 5);
+        assert_eq!(capability::CANCELLATION, 1 << 6);
+        assert_eq!(capability::TIMEOUTS, 1 << 7);
+        assert_eq!(capability::STRUCTURED_ERRORS, 1 << 8);
     }
 
     #[test]

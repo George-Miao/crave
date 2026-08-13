@@ -7,6 +7,7 @@
 use std::{
     cell::{Cell, RefCell},
     collections::HashSet,
+    io::{Read, Write},
     num::NonZeroUsize,
     path::{Path, PathBuf},
     rc::Rc,
@@ -20,13 +21,21 @@ use compio::dispatcher::Dispatcher;
 use snafu::Snafu;
 
 use crate::{
-    manifest::{ManifestError, ManifestReader, ManifestWriter, Version, VersionEdit},
+    compaction::DeferredSstDeletion,
+    error::{Lifecycle, Limit, Poison},
+    iter::AsyncKvIterator,
+    manifest::{ManifestError, ManifestReader, ManifestWriter, StoreLock, Version, VersionEdit},
     memtable::MemTable,
     sstable::{SsTableError, SsTableMeta, SsTableWriter},
     table_cache::TableCache,
+    transaction::{Record, RecordVersion, Transaction, TxnOptions},
     types::{InternalKey, LookupResult, Options, SequenceNumber, ValueType},
     wal::{WalEntry, WalError, WalReader, WalWriter},
 };
+
+const FORMAT_FILE: &str = "FORMAT";
+const FORMAT_MAGIC: &[u8; 4] = b"CRAV";
+const FORMAT_VERSION: u32 = 1;
 
 /// Top-level database errors.
 #[derive(Debug, Snafu)]
@@ -51,6 +60,70 @@ pub enum Error {
         /// Description of the invalid argument.
         message: String,
     },
+
+    /// An input size exceeds its configured limit.
+    #[snafu(display("{resource} has size {actual}, configured limit is {limit}"))]
+    InvalidSize {
+        /// The resource whose byte size is invalid.
+        resource: Limit,
+        /// The supplied size.
+        actual: usize,
+        /// The configured maximum size.
+        limit: usize,
+    },
+
+    /// A counted resource exceeds its configured limit.
+    #[snafu(display("{resource} count is {actual}, configured limit is {limit}"))]
+    ResourceExhausted {
+        /// The resource whose count was exhausted.
+        resource: Limit,
+        /// The requested count.
+        actual: usize,
+        /// The configured maximum count.
+        limit: usize,
+    },
+
+    /// The sequence-number space cannot hold a write batch.
+    #[snafu(display(
+        "sequence space exhausted: last sequence {last}, requested {requested}, maximum {max}"
+    ))]
+    SequenceExhausted {
+        /// The most recently assigned sequence.
+        last: u64,
+        /// The number of new sequences requested.
+        requested: usize,
+        /// The largest supported sequence.
+        max: u64,
+    },
+
+    /// The database uses a newer or otherwise unsupported persisted format.
+    #[snafu(display(
+        "unsupported database format version {found}; maximum supported version is {max_supported}"
+    ))]
+    UnsupportedFormatVersion {
+        /// The version found in the database.
+        found: u32,
+        /// The newest version understood by this build.
+        max_supported: u32,
+    },
+
+    /// Another process or handle owns this database directory.
+    #[snafu(display("database is already open: {}", path.display()))]
+    AlreadyOpen {
+        /// Database directory that is already owned.
+        path: PathBuf,
+    },
+
+    /// The database is closing or closed.
+    #[snafu(display("database is closed"))]
+    Closed,
+
+    /// An earlier I/O failure made further database access unsafe.
+    #[snafu(display("database is poisoned after I/O failure: {message}"))]
+    Poisoned {
+        /// The first I/O failure observed by the database.
+        message: String,
+    },
 }
 
 impl From<WalError> for Error {
@@ -69,6 +142,27 @@ impl From<WalError> for Error {
             },
             WalError::Corruption { message } => Error::Corruption {
                 message: format!("WAL: {message}"),
+            },
+            WalError::InvalidSize {
+                resource,
+                actual,
+                limit,
+            } => Error::InvalidSize {
+                resource,
+                actual,
+                limit,
+            },
+            WalError::ResourceExhausted {
+                resource,
+                actual,
+                limit,
+            } => Error::ResourceExhausted {
+                resource,
+                actual,
+                limit,
+            },
+            WalError::Poisoned => Error::Poisoned {
+                message: "WAL writer is poisoned after an earlier I/O failure".to_string(),
             },
         }
     }
@@ -89,6 +183,10 @@ impl From<ManifestError> for Error {
     fn from(e: ManifestError) -> Self {
         match e {
             ManifestError::Io { source } => Error::Io { source },
+            ManifestError::AlreadyOpen { path } => Error::AlreadyOpen { path },
+            ManifestError::Poisoned => Error::Poisoned {
+                message: "manifest writer is poisoned after an earlier I/O failure".to_string(),
+            },
             other => Error::Corruption {
                 message: other.to_string(),
             },
@@ -152,6 +250,7 @@ impl WriteBatch {
 #[derive(Clone)]
 pub struct Db {
     inner: Rc<DbInner>,
+    commit_gate: Rc<crate::transaction::CommitGate>,
 }
 
 impl std::fmt::Debug for Db {
@@ -163,14 +262,18 @@ impl std::fmt::Debug for Db {
 pub(crate) struct DbInner {
     /// Database directory path.
     path: PathBuf,
+    /// Lifecycle state shared by every clone of this handle.
+    lifecycle: RefCell<Lifecycle>,
     /// Configuration.
     pub(crate) options: Options,
-    /// Active memtable.
-    pub(crate) memtable: RefCell<MemTable>,
-    /// Immutable memtable being flushed (if any).
-    pub(crate) imm_memtable: RefCell<Option<MemTable>>,
+    /// Active memtable, reference-counted so scans can pin its contents.
+    pub(crate) memtable: RefCell<Rc<MemTable>>,
+    /// Immutable memtable being flushed (if any), also pinnable by scans.
+    pub(crate) imm_memtable: RefCell<Option<Rc<MemTable>>>,
     /// Current version (SSTable layout).
     pub(crate) version: RefCell<Rc<Version>>,
+    /// Installed versions and SSTables awaiting safe reclamation.
+    pub(crate) obsolete_ssts: RefCell<DeferredSstDeletion>,
     /// Active WAL writer. Wrapped in `Option` so it can be temporarily taken
     /// out of the `RefCell` across await points without holding a borrow guard.
     wal: RefCell<Option<WalWriter>>,
@@ -184,13 +287,95 @@ pub(crate) struct DbInner {
     next_file_number: Cell<u64>,
     /// Snapshot registry tracking live point-in-time snapshots.
     pub(crate) snapshots: crate::snapshot::SnapshotRegistry,
+    /// Number of currently live scan cursors.
+    pub(crate) live_cursors: Cell<usize>,
     /// Dispatcher for running compaction on worker threads.
     dispatcher: RefCell<Option<Dispatcher>>,
     /// Shared cancellation flag for graceful compaction shutdown.
     compaction_cancelled: Arc<AtomicBool>,
+    /// Exclusive operating-system ownership of the database directory.
+    lock: RefCell<Option<StoreLock>>,
+}
+
+impl DbInner {
+    /// Reclaim obsolete SSTables that have no live version or iterator pin.
+    pub(crate) fn reclaim_obsolete_ssts(&self) -> Result<usize, Error> {
+        self.obsolete_ssts
+            .borrow_mut()
+            .reclaim(&self.table_cache)
+            .map_err(|source| Error::Io { source })
+    }
+
+    /// Reject access unless the database is fully open.
+    pub(crate) fn ensure_open(&self) -> Result<(), Error> {
+        match &*self.lifecycle.borrow() {
+            Lifecycle::Open => Ok(()),
+            Lifecycle::Closing | Lifecycle::Closed => Err(Error::Closed),
+            Lifecycle::Poisoned(poison) => Err(Error::Poisoned {
+                message: poison.message().to_string(),
+            }),
+        }
+    }
+
+    /// Preserve the first I/O error that makes further access unsafe.
+    pub(crate) fn record_failure(&self, error: &Error) {
+        if !matches!(error, Error::Io { .. }) {
+            return;
+        }
+
+        let mut lifecycle = self.lifecycle.borrow_mut();
+        if matches!(&*lifecycle, Lifecycle::Open | Lifecycle::Closing) {
+            *lifecycle = Lifecycle::Poisoned(Poison::new(error.to_string()));
+        }
+    }
+
+    /// Return a typed terminal error when an owned writer is unavailable.
+    fn unavailable(&self, component: &str) -> Error {
+        let poison = Poison::new(format!("{component} is unavailable"));
+        let error = Error::Poisoned {
+            message: poison.message().to_string(),
+        };
+        let mut lifecycle = self.lifecycle.borrow_mut();
+        if matches!(&*lifecycle, Lifecycle::Open | Lifecycle::Closing) {
+            *lifecycle = Lifecycle::Poisoned(poison);
+        }
+        error
+    }
+
+    fn take_wal(&self) -> Result<WalWriter, Error> {
+        self.wal
+            .borrow_mut()
+            .take()
+            .ok_or_else(|| self.unavailable("WAL writer"))
+    }
+
+    fn take_manifest(&self) -> Result<ManifestWriter, Error> {
+        self.manifest
+            .borrow_mut()
+            .take()
+            .ok_or_else(|| self.unavailable("manifest writer"))
+    }
 }
 
 impl Db {
+    /// Reject access unless the database is fully open.
+    pub(crate) fn ensure_open(&self) -> Result<(), Error> {
+        self.inner.ensure_open()
+    }
+
+    /// Acquire the cooperative gate shared by every writer and close.
+    pub(crate) async fn lock_commit(&self) -> crate::transaction::CommitGuard<'_> {
+        self.commit_gate.lock().await
+    }
+
+    /// Record an I/O failure before returning it to the caller.
+    fn finish<T>(&self, result: Result<T, Error>) -> Result<T, Error> {
+        if let Err(error) = &result {
+            self.inner.record_failure(error);
+        }
+        result
+    }
+
     /// Open or create a database at the given path.
     ///
     /// If the directory does not exist, it is created. If a `MANIFEST` file
@@ -201,16 +386,27 @@ impl Db {
     ///
     /// Returns [`Error`] on I/O failure or data corruption during recovery.
     pub async fn open(path: impl AsRef<Path>, options: Options) -> Result<Self, Error> {
-        let path = path.as_ref().to_path_buf();
+        validate_options(&options)?;
 
-        // Ensure directory exists.
-        std::fs::create_dir_all(&path).map_err(|e| Error::Io { source: e })?;
+        let path = path.as_ref().to_path_buf();
+        let parents_to_sync = missing_directory_parents(&path);
+        std::fs::create_dir_all(&path).map_err(|source| Error::Io { source })?;
+        for parent in parents_to_sync {
+            crate::io::sync_dir(parent)
+                .await
+                .map_err(|source| Error::Io { source })?;
+        }
+        let lock = StoreLock::acquire(&path)?;
+        ensure_format_version(&path)?;
+        crate::io::sync_dir(&path)
+            .await
+            .map_err(|source| Error::Io { source })?;
 
         let manifest_path = path.join("MANIFEST");
         if manifest_path.exists() {
-            Self::recover(path, options).await
+            Self::recover(path, options, lock).await
         } else {
-            Self::create_fresh(path, options).await
+            Self::create_fresh(path, options, lock).await
         }
     }
 
@@ -223,6 +419,8 @@ impl Db {
     ///
     /// Returns [`Error`] on I/O failure when reading SSTables.
     pub async fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, Error> {
+        self.ensure_open()?;
+        self.validate_key(key)?;
         let seq = SequenceNumber::new(self.inner.last_sequence.get());
         let lookup_key = InternalKey::lookup_key(key.to_vec(), seq);
 
@@ -249,7 +447,8 @@ impl Db {
 
         // 3. Search SSTables via version.
         let version = self.inner.version.borrow().clone();
-        self.search_sstables(&version, &lookup_key).await
+        let result = self.search_sstables(&version, &lookup_key).await;
+        self.finish(result)
     }
 
     /// Insert or update a key-value pair.
@@ -258,6 +457,10 @@ impl Db {
     ///
     /// Returns [`Error`] on WAL write failure or flush failure.
     pub async fn put(&self, key: &[u8], value: &[u8]) -> Result<(), Error> {
+        self.ensure_open()?;
+        self.validate_key(key)?;
+        self.validate_value(value)?;
+
         let mut batch = WriteBatch::new();
         batch.put(key.to_vec(), value.to_vec());
         self.write(batch).await
@@ -271,6 +474,9 @@ impl Db {
     ///
     /// Returns [`Error`] on WAL write failure or flush failure.
     pub async fn delete(&self, key: &[u8]) -> Result<(), Error> {
+        self.ensure_open()?;
+        self.validate_key(key)?;
+
         let mut batch = WriteBatch::new();
         batch.delete(key.to_vec());
         self.write(batch).await
@@ -288,9 +494,25 @@ impl Db {
     /// Returns [`Error`] on WAL write failure, flush failure, or if writes are
     /// stalled due to excessive L0 file count.
     pub async fn write(&self, batch: WriteBatch) -> Result<(), Error> {
+        self.ensure_open()?;
         if batch.is_empty() {
             return Ok(());
         }
+
+        let _guard = self.lock_commit().await;
+        self.ensure_open()?;
+        self.write_locked(batch, self.inner.options.sync_writes)
+            .await
+    }
+
+    /// Publish a batch while the caller holds the database commit gate.
+    pub(crate) async fn write_locked(&self, batch: WriteBatch, sync: bool) -> Result<(), Error> {
+        self.ensure_open()?;
+        if batch.is_empty() {
+            return Ok(());
+        }
+
+        let (base_seq, last_seq) = self.validate_batch(&batch)?;
 
         // Check write stall condition before accepting the write.
         if self.should_stall() {
@@ -299,14 +521,9 @@ impl Db {
             });
         }
 
-        // Assign sequence numbers.
-        let base_seq = self.inner.last_sequence.get() + 1;
-        let count = batch.len() as u64;
-        self.inner.last_sequence.set(base_seq + count - 1);
-
         let base_sequence = SequenceNumber::new(base_seq);
 
-        // Convert batch entries to WAL entries.
+        // Convert batch entries only after all size and sequence checks pass.
         let wal_entries: Vec<WalEntry> = batch
             .entries
             .iter()
@@ -326,23 +543,35 @@ impl Db {
 
         // Write to WAL. We cannot hold a RefCell borrow across await points,
         // so we take the writer out, use it, and put it back.
-        let mut wal = self
-            .inner
-            .wal
-            .borrow_mut()
-            .take()
-            .expect("WAL writer missing");
-        wal.append(base_sequence, &wal_entries).await?;
-        if self.inner.options.sync_writes {
-            wal.sync().await?;
+        let mut wal = self.inner.take_wal()?;
+        let checkpoint = wal.checkpoint();
+        let wal_result = match wal.append(base_sequence, &wal_entries).await {
+            Ok(()) if sync => wal.sync().await,
+            result => result,
+        };
+        if wal_result.is_err() {
+            let _ = wal.discard_after(checkpoint).await;
         }
+        // A failed writer remains owned by the database in its explicit
+        // poisoned state. No later call can mistake it for a closed handle.
         *self.inner.wal.borrow_mut() = Some(wal);
+        if let Err(error) = wal_result {
+            return self.finish(Err(error.into()));
+        }
+
+        // Publish the sequence only after the entire WAL batch succeeds.
+        self.inner.last_sequence.set(last_seq);
 
         // Insert into memtable.
         {
             let memtable = self.inner.memtable.borrow();
             for (i, entry) in batch.entries.iter().enumerate() {
-                let seq = SequenceNumber::new(base_seq + i as u64);
+                let offset = u64::try_from(i).map_err(|_| Error::SequenceExhausted {
+                    last: base_seq,
+                    requested: batch.len(),
+                    max: SequenceNumber::MAX,
+                })?;
+                let seq = SequenceNumber::new(base_seq + offset);
                 match entry {
                     BatchEntry::Put { key, value } => {
                         let ikey = InternalKey {
@@ -370,10 +599,93 @@ impl Db {
             memtable.approximate_size() >= self.inner.options.memtable_size
         };
         if needs_flush {
-            self.flush().await?;
+            let result = self.flush_inner().await;
+            self.finish(result)?;
         }
 
         Ok(())
+    }
+
+    pub(crate) fn validate_key(&self, key: &[u8]) -> Result<(), Error> {
+        check_size(
+            Limit::UserKeyBytes,
+            key.len(),
+            self.inner.options.max_user_key_bytes,
+        )
+    }
+
+    pub(crate) fn validate_transaction_staged_bytes(&self, bytes: usize) -> Result<(), Error> {
+        check_size(
+            Limit::TransactionStagedBytes,
+            bytes,
+            self.inner.options.max_transaction_staged_bytes,
+        )
+    }
+
+    fn validate_value(&self, value: &[u8]) -> Result<(), Error> {
+        check_size(
+            Limit::ValueBytes,
+            value.len(),
+            self.inner.options.max_value_bytes,
+        )
+    }
+
+    pub(crate) fn validate_batch(&self, batch: &WriteBatch) -> Result<(u64, u64), Error> {
+        check_count(
+            Limit::BatchEntries,
+            batch.len(),
+            self.inner.options.max_batch_entries,
+        )?;
+        check_count(Limit::BatchEntries, batch.len(), wal_u32_limit())?;
+
+        let mut encoded_bytes = 12usize;
+        for entry in &batch.entries {
+            let (key, value) = match entry {
+                BatchEntry::Put { key, value } => (key, value.as_slice()),
+                BatchEntry::Delete { key } => (key, &[][..]),
+            };
+            self.validate_key(key)?;
+            self.validate_value(value)?;
+            check_size(Limit::UserKeyBytes, key.len(), wal_u32_limit())?;
+            check_size(Limit::ValueBytes, value.len(), wal_u32_limit())?;
+
+            encoded_bytes = encoded_bytes
+                .checked_add(9)
+                .and_then(|size| size.checked_add(key.len()))
+                .and_then(|size| size.checked_add(value.len()))
+                .ok_or(Error::InvalidSize {
+                    resource: Limit::BatchBytes,
+                    actual: usize::MAX,
+                    limit: self.inner.options.max_batch_bytes,
+                })?;
+        }
+        check_size(
+            Limit::BatchBytes,
+            encoded_bytes,
+            self.inner.options.max_batch_bytes,
+        )?;
+
+        let count = u64::try_from(batch.len()).map_err(|_| Error::SequenceExhausted {
+            last: self.inner.last_sequence.get(),
+            requested: batch.len(),
+            max: SequenceNumber::MAX,
+        })?;
+        let last = self.inner.last_sequence.get();
+        let final_seq = last
+            .checked_add(count)
+            .filter(|seq| *seq <= SequenceNumber::MAX)
+            .ok_or(Error::SequenceExhausted {
+                last,
+                requested: batch.len(),
+                max: SequenceNumber::MAX,
+            })?;
+        let base_seq = last.checked_add(1).ok_or(Error::SequenceExhausted {
+            last,
+            requested: batch.len(),
+            max: SequenceNumber::MAX,
+        })?;
+
+        Ok((base_seq, final_seq))
     }
 
     /// Force flush the active memtable to an SSTable.
@@ -386,106 +698,114 @@ impl Db {
     ///
     /// Returns [`Error`] on I/O failure during any step.
     pub async fn flush(&self) -> Result<(), Error> {
-        // If memtable is empty, nothing to do.
-        let is_empty = self.inner.memtable.borrow().is_empty();
-        if is_empty {
+        self.ensure_open()?;
+        let _guard = self.lock_commit().await;
+        self.ensure_open()?;
+        let result = self.flush_inner().await;
+        self.finish(result)
+    }
+
+    async fn flush_inner(&self) -> Result<(), Error> {
+        if self.inner.memtable.borrow().is_empty() {
             return Ok(());
         }
-
-        // Guard: if the immutable memtable is still occupied from a previous
-        // flush, we cannot proceed. In our single-threaded synchronous flush
-        // model this should not happen, but guard defensively.
         if self.inner.imm_memtable.borrow().is_some() {
             return Ok(());
         }
 
-        // 1. Freeze current memtable → move to imm_memtable.
+        // Existing scans retain the frozen table through their own `Rc`.
         let frozen = {
             let mut memtable = self.inner.memtable.borrow_mut();
-            std::mem::take(&mut *memtable)
+            std::mem::replace(&mut *memtable, Rc::new(MemTable::new()))
         };
         *self.inner.imm_memtable.borrow_mut() = Some(frozen);
 
-        // 2. Create new WAL.
-        let old_wal_num = {
-            // Determine current WAL file number from the version's log_number.
-            let version = self.inner.version.borrow();
-            version.log_number
-        };
-        let new_wal_num = alloc_file_number(&self.inner);
-        let new_wal = WalWriter::create(wal_path(&self.inner.path, new_wal_num)).await?;
-        *self.inner.wal.borrow_mut() = Some(new_wal);
+        let result = self.flush_immutable().await;
+        if result.is_err() {
+            // Before manifest publication, the old WAL is still authoritative.
+            // Restore its memtable so a retry cannot hide acknowledged data.
+            let frozen = self.inner.imm_memtable.borrow_mut().take();
+            if let Some(frozen) = frozen {
+                let mut memtable = self.inner.memtable.borrow_mut();
+                if memtable.is_empty() {
+                    *memtable = frozen;
+                } else {
+                    *self.inner.imm_memtable.borrow_mut() = Some(frozen);
+                }
+            }
+        }
+        result
+    }
 
-        // 3. Write immutable memtable to a new SSTable.
-        // We take the imm_memtable out to avoid holding a borrow across await.
+    async fn flush_immutable(&self) -> Result<(), Error> {
+        let old_wal_num = self.inner.version.borrow().log_number;
+        let new_wal_num = alloc_file_number(&self.inner);
+        let mut new_wal = WalWriter::create(wal_path(&self.inner.path, new_wal_num)).await?;
+        new_wal.sync().await?;
+
         let sst_file_num = alloc_file_number(&self.inner);
-        let sst_path = sst_path(&self.inner.path, sst_file_num);
+        let table_path = sst_path(&self.inner.path, sst_file_num);
         let imm = self
             .inner
             .imm_memtable
-            .borrow_mut()
-            .take()
-            .expect("just set imm_memtable");
+            .borrow()
+            .as_ref()
+            .cloned()
+            .ok_or_else(|| Error::Corruption {
+                message: "immutable memtable missing during flush".to_string(),
+            })?;
         let meta =
-            write_memtable_to_sst(&imm, &sst_path, sst_file_num, &self.inner.options).await?;
-        // Put it back temporarily for the version update (not strictly needed but
-        // keeps state consistent in case of future changes).
-        *self.inner.imm_memtable.borrow_mut() = Some(imm);
+            write_memtable_to_sst(&imm, &table_path, sst_file_num, &self.inner.options).await?;
 
-        // Sync directory to make the new SSTable durable before updating manifest.
-        crate::util::sync_dir(&self.inner.path)
+        // `SsTableWriter::finish` synced file contents. This directory sync
+        // persists both the new table and the replacement WAL entries before
+        // the manifest is allowed to reference either file.
+        crate::io::sync_dir(&self.inner.path)
             .await
-            .map_err(|e| Error::Io { source: e })?;
+            .map_err(|source| Error::Io { source })?;
 
-        // 4. Update manifest with a VersionEdit.
-        let new_seq = SequenceNumber::new(self.inner.last_sequence.get());
         let edit = VersionEdit {
             new_files: vec![(0, meta)],
             deleted_files: Vec::new(),
-            last_sequence: Some(new_seq),
+            last_sequence: Some(SequenceNumber::new(self.inner.last_sequence.get())),
             next_file_number: Some(self.inner.next_file_number.get()),
             log_number: Some(new_wal_num),
             prev_log_number: Some(0),
             is_snapshot: false,
         };
-        // Take manifest out to use across await points.
-        let mut manifest = self
-            .inner
-            .manifest
-            .borrow_mut()
-            .take()
-            .expect("manifest writer missing");
-        let edit_result = manifest.add_edit(&edit).await;
-        if let Err(e) = edit_result {
-            *self.inner.manifest.borrow_mut() = Some(manifest);
-            return Err(e.into());
-        }
-        let sync_result = manifest.sync().await;
-        if let Err(e) = sync_result {
-            *self.inner.manifest.borrow_mut() = Some(manifest);
-            return Err(e.into());
-        }
+        let mut manifest = self.inner.take_manifest()?;
+        let manifest_result = match manifest.add_edit(&edit).await {
+            Ok(()) => manifest.sync().await,
+            error => error,
+        };
+        // Append and sync failures leave the owned writer explicitly poisoned.
         *self.inner.manifest.borrow_mut() = Some(manifest);
+        manifest_result?;
 
-        // 5. Update version.
         {
             let mut version_ref = self.inner.version.borrow_mut();
-            let new_version = version_ref.apply(&edit);
-            *version_ref = Rc::new(new_version);
+            let new_version = Rc::new(version_ref.apply(&edit));
+            self.inner
+                .obsolete_ssts
+                .borrow_mut()
+                .track_version(&new_version);
+            *version_ref = new_version;
         }
-
-        // 6. Delete old WAL (best-effort).
-        let old_wal_path = wal_path(&self.inner.path, old_wal_num);
-        let _ = std::fs::remove_file(old_wal_path);
-        let _ = crate::util::sync_dir(&self.inner.path).await;
-
-        // 7. Clear imm_memtable.
+        *self.inner.wal.borrow_mut() = Some(new_wal);
         *self.inner.imm_memtable.borrow_mut() = None;
 
-        // 8. Run compaction if needed.
-        self.maybe_compact().await?;
+        let old_wal_path = wal_path(&self.inner.path, old_wal_num);
+        match crate::io::remove_file(old_wal_path) {
+            Ok(()) => {
+                crate::io::sync_dir(&self.inner.path)
+                    .await
+                    .map_err(|source| Error::Io { source })?;
+            }
+            Err(source) if source.kind() == std::io::ErrorKind::NotFound => {}
+            Err(source) => return Err(Error::Io { source }),
+        }
 
-        Ok(())
+        self.maybe_compact().await
     }
 
     /// Run compaction if needed. Called after flush.
@@ -510,7 +830,10 @@ impl Db {
         };
         // RefCell borrow dropped — safe to await.
 
-        let Some(mut task) = task else { return Ok(()) };
+        let Some(mut task) = task else {
+            self.inner.reclaim_obsolete_ssts()?;
+            return Ok(());
+        };
 
         // Use the smallest live snapshot as the compaction floor so that
         // entries visible to any snapshot are preserved.
@@ -567,10 +890,11 @@ impl Db {
             return Ok(());
         }
 
-        // Sync directory to make new SSTables durable.
-        crate::util::sync_dir(&self.inner.path)
+        // Each output file synced its contents before completion. Persist the
+        // directory entries before manifest publication.
+        crate::io::sync_dir(&self.inner.path)
             .await
-            .map_err(|e| Error::Io { source: e })?;
+            .map_err(|source| Error::Io { source })?;
 
         // Apply result as a VersionEdit.
         let edit = VersionEdit {
@@ -585,12 +909,7 @@ impl Db {
         };
 
         // Write edit to manifest.
-        let mut manifest = self
-            .inner
-            .manifest
-            .borrow_mut()
-            .take()
-            .expect("manifest writer missing");
+        let mut manifest = self.inner.take_manifest()?;
         let edit_result = manifest.add_edit(&edit).await;
         if let Err(e) = edit_result {
             *self.inner.manifest.borrow_mut() = Some(manifest);
@@ -603,28 +922,26 @@ impl Db {
         }
         *self.inner.manifest.borrow_mut() = Some(manifest);
 
-        // Update version.
+        // Install the new version before queueing its obsolete inputs. All
+        // previously installed versions remain tracked weakly, so a snapshot
+        // can keep any shared input file alive.
         {
             let mut version_ref = self.inner.version.borrow_mut();
-            let new_version = version_ref.apply(&edit);
-            *version_ref = Rc::new(new_version);
+            let new_version = Rc::new(version_ref.apply(&edit));
+            self.inner
+                .obsolete_ssts
+                .borrow_mut()
+                .track_version(&new_version);
+            *version_ref = new_version;
         }
-
-        // Delete obsolete files (best-effort).
-        for &(_, file_number) in &result.deleted_files {
-            let path = sst_path(&self.inner.path, file_number);
-            let _ = std::fs::remove_file(&path);
-            self.inner.table_cache.evict(file_number);
-        }
+        self.inner
+            .obsolete_ssts
+            .borrow_mut()
+            .queue(&self.inner.path, &result.deleted_files);
 
         // Compact the manifest: append a snapshot so future recovery is faster.
         let current_version = self.inner.version.borrow().clone();
-        let mut manifest = self
-            .inner
-            .manifest
-            .borrow_mut()
-            .take()
-            .expect("manifest writer missing after compaction edit");
+        let mut manifest = self.inner.take_manifest()?;
         let compact_result = manifest.compact(&current_version).await;
         if let Err(e) = compact_result {
             *self.inner.manifest.borrow_mut() = Some(manifest);
@@ -632,6 +949,7 @@ impl Db {
         }
         *self.inner.manifest.borrow_mut() = Some(manifest);
 
+        self.inner.reclaim_obsolete_ssts()?;
         Ok(())
     }
 
@@ -647,18 +965,38 @@ impl Db {
     }
 
     /// Create a fresh database (no existing MANIFEST).
-    async fn create_fresh(path: PathBuf, options: Options) -> Result<Self, Error> {
+    async fn create_fresh(path: PathBuf, options: Options, lock: StoreLock) -> Result<Self, Error> {
         let version = Version::new(options.max_levels);
+        let file_num = 1u64;
+        let wal_file = wal_path(&path, file_num);
+        let manifest_tmp = path.join("MANIFEST.tmp");
 
-        let file_num = 1u64; // first WAL file
-        let wal = WalWriter::create(wal_path(&path, file_num)).await?;
+        // A missing MANIFEST means these names can only be unpublished debris
+        // from an interrupted first creation.
+        remove_if_exists(&manifest_tmp)?;
+        remove_if_exists(&wal_file)?;
+
+        let mut wal = WalWriter::create(&wal_file).await?;
+        wal.sync().await?;
 
         let mut initial_version = version.clone();
         initial_version.log_number = file_num;
         initial_version.next_file_number = file_num + 1;
         initial_version.last_sequence = SequenceNumber::new(1);
 
-        let manifest = ManifestWriter::create(path.join("MANIFEST"), &initial_version).await?;
+        let mut manifest = ManifestWriter::create(&manifest_tmp, &initial_version).await?;
+        manifest.sync().await?;
+
+        // First persist all newly created directory entries, then atomically
+        // publish the synced manifest and persist that rename.
+        crate::io::sync_dir(&path)
+            .await
+            .map_err(|source| Error::Io { source })?;
+        crate::io::rename(&manifest_tmp, path.join("MANIFEST"))
+            .map_err(|source| Error::Io { source })?;
+        crate::io::sync_dir(&path)
+            .await
+            .map_err(|source| Error::Io { source })?;
 
         let dispatcher = Dispatcher::builder()
             .worker_threads(NonZeroUsize::new(2).expect("non-zero"))
@@ -667,29 +1005,36 @@ impl Db {
             .build()
             .map_err(|e| Error::Io { source: e })?;
 
+        let initial_version = Rc::new(initial_version);
         let inner = DbInner {
             table_cache: TableCache::new(path.clone(), options.max_open_files),
             path,
+            lock: RefCell::new(Some(lock)),
+            lifecycle: RefCell::new(Lifecycle::Open),
             options,
-            memtable: RefCell::new(MemTable::new()),
+            memtable: RefCell::new(Rc::new(MemTable::new())),
             imm_memtable: RefCell::new(None),
-            version: RefCell::new(Rc::new(initial_version.clone())),
+            version: RefCell::new(Rc::clone(&initial_version)),
+            obsolete_ssts: RefCell::new(DeferredSstDeletion::new(&initial_version)),
             wal: RefCell::new(Some(wal)),
             manifest: RefCell::new(Some(manifest)),
             last_sequence: Cell::new(initial_version.last_sequence.get()),
             next_file_number: Cell::new(initial_version.next_file_number),
             snapshots: crate::snapshot::SnapshotRegistry::new(),
+            live_cursors: Cell::new(0),
             dispatcher: RefCell::new(Some(dispatcher)),
             compaction_cancelled: Arc::new(AtomicBool::new(false)),
         };
 
         Ok(Self {
             inner: Rc::new(inner),
+            commit_gate: Rc::new(crate::transaction::CommitGate::new()),
         })
     }
 
     /// Recover an existing database from MANIFEST and WAL files.
-    async fn recover(path: PathBuf, options: Options) -> Result<Self, Error> {
+    async fn recover(path: PathBuf, options: Options, lock: StoreLock) -> Result<Self, Error> {
+        crate::io::check_reopen().map_err(|source| Error::Io { source })?;
         let recovered_version = ManifestReader::recover(path.join("MANIFEST")).await?;
 
         // Replay WALs into a fresh memtable.
@@ -709,10 +1054,21 @@ impl Db {
             }
         }
 
+        // Remove files from an earlier interrupted recovery before reusing the
+        // manifest's next file number.
+        cleanup_orphans(&path, &recovered_version)?;
+        crate::io::sync_dir(&path)
+            .await
+            .map_err(|source| Error::Io { source })?;
+
         // Allocate a new WAL for continued writes.
         let new_wal_num = recovered_version.next_file_number;
         let next_file_number = new_wal_num + 1;
-        let wal = WalWriter::create(wal_path(&path, new_wal_num)).await?;
+        let mut wal = WalWriter::create(wal_path(&path, new_wal_num)).await?;
+        wal.sync().await?;
+        crate::io::sync_dir(&path)
+            .await
+            .map_err(|source| Error::Io { source })?;
 
         // Open manifest for appending.
         let manifest = ManifestWriter::open_existing(path.join("MANIFEST")).await?;
@@ -733,6 +1089,9 @@ impl Db {
 
         // Remove orphan files left by incomplete operations or crashes.
         cleanup_orphans(&path, &current_version)?;
+        crate::io::sync_dir(&path)
+            .await
+            .map_err(|source| Error::Io { source })?;
 
         let dispatcher = Dispatcher::builder()
             .worker_threads(NonZeroUsize::new(2).expect("non-zero"))
@@ -741,24 +1100,30 @@ impl Db {
             .build()
             .map_err(|e| Error::Io { source: e })?;
 
+        let current_version = Rc::new(current_version);
         let inner = DbInner {
             table_cache: TableCache::new(path.clone(), options.max_open_files),
             path,
+            lock: RefCell::new(Some(lock)),
+            lifecycle: RefCell::new(Lifecycle::Open),
             options,
-            memtable: RefCell::new(memtable),
+            memtable: RefCell::new(Rc::new(memtable)),
             imm_memtable: RefCell::new(None),
-            version: RefCell::new(Rc::new(current_version)),
+            version: RefCell::new(Rc::clone(&current_version)),
+            obsolete_ssts: RefCell::new(DeferredSstDeletion::new(&current_version)),
             wal: RefCell::new(Some(wal)),
             manifest: RefCell::new(Some(manifest)),
             last_sequence: Cell::new(max_seq),
             next_file_number: Cell::new(next_file_number),
             snapshots: crate::snapshot::SnapshotRegistry::new(),
+            live_cursors: Cell::new(0),
             dispatcher: RefCell::new(Some(dispatcher)),
             compaction_cancelled: Arc::new(AtomicBool::new(false)),
         };
 
         Ok(Self {
             inner: Rc::new(inner),
+            commit_gate: Rc::new(crate::transaction::CommitGate::new()),
         })
     }
 
@@ -828,142 +1193,511 @@ impl Db {
         Ok(result)
     }
 
+    /// Starts a transaction with one pinned snapshot and an empty write set.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Closed`] or [`Error::Poisoned`] when the database no
+    /// longer accepts access, and [`Error::ResourceExhausted`] when the live
+    /// snapshot limit has been reached.
+    pub fn begin(&self, options: TxnOptions) -> Result<Transaction, Error> {
+        let snapshot = self.snapshot()?;
+        Ok(Transaction::new(self.clone(), snapshot, options))
+    }
+
+    pub(crate) fn latest_sequence(&self) -> SequenceNumber {
+        SequenceNumber::new(self.inner.last_sequence.get())
+    }
+
+    pub(crate) fn current_version(&self) -> Rc<Version> {
+        self.inner.version.borrow().clone()
+    }
+
+    pub(crate) fn current_memtables(&self) -> (Rc<MemTable>, Option<Rc<MemTable>>) {
+        (
+            self.inner.memtable.borrow().clone(),
+            self.inner.imm_memtable.borrow().clone(),
+        )
+    }
+
+    /// Read a value and its opaque record version from one pinned view.
+    pub(crate) async fn record_at(
+        &self,
+        key: &[u8],
+        sequence: SequenceNumber,
+        version: &Version,
+        memtable: &MemTable,
+        imm_memtable: Option<&MemTable>,
+    ) -> Result<Option<Record>, Error> {
+        self.ensure_open()?;
+        self.validate_key(key)?;
+        let result = self
+            .record_at_inner(key, sequence, version, memtable, imm_memtable)
+            .await;
+        self.finish(result)
+    }
+
+    async fn record_at_inner(
+        &self,
+        key: &[u8],
+        sequence: SequenceNumber,
+        version: &Version,
+        memtable: &MemTable,
+        imm_memtable: Option<&MemTable>,
+    ) -> Result<Option<Record>, Error> {
+        let mut newest = newest_memtable_record(memtable, key, sequence);
+        if let Some(memtable) = imm_memtable {
+            retain_newer_record(&mut newest, newest_memtable_record(memtable, key, sequence));
+        }
+
+        for level in &version.levels {
+            for meta in level {
+                if key < meta.smallest_key.user_key.as_slice()
+                    || key > meta.largest_key.user_key.as_slice()
+                {
+                    continue;
+                }
+
+                let reader = self.inner.table_cache.get_reader(meta.file_number).await?;
+                let mut iter = crate::iter::SsTableIter::new(reader);
+                while let Some(entry) = iter.next().await? {
+                    match entry.key.user_key.as_slice().cmp(key) {
+                        std::cmp::Ordering::Less => continue,
+                        std::cmp::Ordering::Greater => break,
+                        std::cmp::Ordering::Equal if entry.key.sequence > sequence => continue,
+                        std::cmp::Ordering::Equal => {
+                            retain_newer_record(
+                                &mut newest,
+                                Some((entry.key.sequence, entry.key.value_type, entry.value)),
+                            );
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        Ok(match newest {
+            Some((_, ValueType::Delete, _)) | None => None,
+            Some((version, ValueType::Put, value)) => Some(Record::persisted(
+                value,
+                RecordVersion::from_sequence(version),
+            )),
+            Some((_, ValueType::Seek, _)) => None,
+        })
+    }
+
     /// Create a point-in-time snapshot of the database.
     ///
-    /// The snapshot pins the current sequence number so that reads through it
-    /// always see data as of this moment, even if subsequent writes modify or
-    /// delete keys. Compaction will not drop entries visible to any live
-    /// snapshot.
+    /// The snapshot pins the current sequence number, memtables, and SSTable
+    /// version. Point reads and scans through it therefore share one view even
+    /// if later writes, flushes, or compactions change the live database.
     ///
     /// The snapshot is released when it is dropped.
-    pub fn snapshot(&self) -> crate::snapshot::Snapshot {
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Closed`] or [`Error::Poisoned`] when the database no
+    /// longer accepts access, or [`Error::ResourceExhausted`] at the configured
+    /// live-snapshot limit.
+    pub fn snapshot(&self) -> Result<crate::snapshot::Snapshot, Error> {
+        self.ensure_open()?;
+        let live = self.inner.snapshots.len();
+        let limit = self.inner.options.max_live_snapshots;
+        if live >= limit {
+            return Err(Error::ResourceExhausted {
+                resource: Limit::LiveSnapshots,
+                actual: live.saturating_add(1),
+                limit,
+            });
+        }
         let seq = SequenceNumber::new(self.inner.last_sequence.get());
         self.inner.snapshots.acquire(seq);
         let version = self.inner.version.borrow().clone();
-        crate::snapshot::Snapshot::new(seq, version, Rc::clone(&self.inner))
+        let memtable = self.inner.memtable.borrow().clone();
+        let imm_memtable = self.inner.imm_memtable.borrow().clone();
+        Ok(crate::snapshot::Snapshot::new(
+            seq,
+            version,
+            memtable,
+            imm_memtable,
+            Rc::clone(&self.inner),
+        ))
     }
 
     /// Create an iterator over all entries in the database.
     ///
     /// The iterator yields entries in ascending user-key order. Each user key
-    /// appears at most once (the newest visible version). Deleted keys are
-    /// skipped.
-    ///
-    /// The iterator sees a consistent snapshot taken at the moment `iter()` is
-    /// called.
+    /// appears at most once (the newest visible version), and deleted keys are
+    /// skipped. It uses one sequence, memtable set, and SSTable version
+    /// captured when this method is called.
     ///
     /// # Errors
     ///
-    /// Returns [`Error`] on I/O failure when opening SSTable files.
+    /// Returns [`Error`] if the database is closed or poisoned, the live-cursor
+    /// limit is exhausted, or an overlapping SSTable cannot be opened.
     pub async fn iter(&self) -> Result<crate::db_iter::DbIterator, Error> {
-        self.range_inner(None, None).await
+        let result = self.range_inner(None, None).await;
+        self.finish(result)
     }
 
     /// Create an iterator over the key range `[start, end)`.
     ///
-    /// Only entries whose user key is `>= start` and `< end` are yielded, in
-    /// ascending user-key order. Each user key appears at most once.
+    /// The lower bound is inclusive and the upper bound is exclusive. Results
+    /// are in ascending user-key order, each visible user key appears once, and
+    /// tombstones are omitted. If `start >= end`, the iterator is empty.
+    ///
+    /// The scan uses one sequence, memtable set, and SSTable version captured
+    /// when this method is called.
     ///
     /// # Errors
     ///
-    /// Returns [`Error`] on I/O failure when opening SSTable files.
+    /// Returns [`Error`] if a bound exceeds the configured key-size limit, the
+    /// database is closed or poisoned, the live-cursor limit is exhausted, or
+    /// an overlapping SSTable cannot be opened.
     pub async fn range(
         &self,
         start: &[u8],
         end: &[u8],
     ) -> Result<crate::db_iter::DbIterator, Error> {
-        self.range_inner(Some(start), Some(end)).await
+        let result = self.range_inner(Some(start), Some(end)).await;
+        self.finish(result)
     }
 
-    /// Internal helper for building a `DbIterator` with optional bounds.
+    /// Build a database iterator from one captured read view.
     async fn range_inner(
         &self,
-        _start: Option<&[u8]>,
+        start: Option<&[u8]>,
         end: Option<&[u8]>,
     ) -> Result<crate::db_iter::DbIterator, Error> {
-        let seq = SequenceNumber::new(self.inner.last_sequence.get());
+        self.ensure_open()?;
+        let sequence = SequenceNumber::new(self.inner.last_sequence.get());
         let version = self.inner.version.borrow().clone();
-
-        // Build iterator sources: memtable + imm_memtable + SSTable iterators.
-        let mut sources: Vec<crate::merge_iter::IterSource> = Vec::new();
-
-        // Active memtable.
-        {
-            let memtable = self.inner.memtable.borrow();
-            sources.push(crate::merge_iter::IterSource::MemTable(
-                crate::merge_iter::MemTableIteratorAdapter::new(&memtable),
-            ));
-        }
-
-        // Immutable memtable (if any).
-        {
-            let imm = self.inner.imm_memtable.borrow();
-            if let Some(ref m) = *imm {
-                sources.push(crate::merge_iter::IterSource::MemTable(
-                    crate::merge_iter::MemTableIteratorAdapter::new(m),
-                ));
-            }
-        }
-
-        // SSTable iterators for all files in all levels.
-        for level in &version.levels {
-            for meta in level {
-                let reader = self.inner.table_cache.get_reader(meta.file_number).await?;
-                sources.push(crate::merge_iter::IterSource::SsTable(
-                    crate::iter::SsTableIter::new(reader),
-                ));
-            }
-        }
-
-        let merge = crate::merge_iter::MergeIterator::new(sources);
-        let end_bound = end.map(|e| e.to_vec());
-
-        Ok(crate::db_iter::DbIterator::new(merge, seq, end_bound))
+        let memtable = self.inner.memtable.borrow().clone();
+        let imm_memtable = self.inner.imm_memtable.borrow().clone();
+        build_iterator(
+            &self.inner,
+            &version,
+            sequence,
+            memtable,
+            imm_memtable,
+            start,
+            end,
+        )
+        .await
     }
 
     /// Close the database gracefully.
     ///
-    /// Signals cancellation to any in-flight compaction, flushes the active
-    /// memtable (if non-empty), shuts down the dispatcher (waiting for
-    /// in-flight tasks), syncs the manifest, and releases file handles.
-    /// After calling `close`, subsequent write operations will panic on the
-    /// missing WAL/manifest.
+    /// Closing is idempotent. It prevents new commits, signals cancellation
+    /// to compaction, flushes accepted writes, shuts down background work,
+    /// releases file handles, and finally releases exclusive directory
+    /// ownership. A poisoned database skips the unsafe final flush but still
+    /// releases its resources.
     ///
     /// # Errors
     ///
-    /// Returns [`Error`] on I/O failure during the final flush or manifest
-    /// sync.
+    /// Returns the first failure observed during shutdown. Resources are still
+    /// released, and repeated calls succeed.
     pub async fn close(&self) -> Result<(), Error> {
-        // 1. Signal cancellation to any in-flight compaction.
+        let _guard = self.lock_commit().await;
+        let was_poisoned = {
+            let mut lifecycle = self.inner.lifecycle.borrow_mut();
+            match std::mem::replace(&mut *lifecycle, Lifecycle::Closing) {
+                Lifecycle::Open => false,
+                Lifecycle::Closing => return Ok(()),
+                Lifecycle::Closed => {
+                    *lifecycle = Lifecycle::Closed;
+                    return Ok(());
+                }
+                poisoned @ Lifecycle::Poisoned(_) => {
+                    *lifecycle = poisoned;
+                    true
+                }
+            }
+        };
+
         self.inner
             .compaction_cancelled
             .store(true, Ordering::Relaxed);
 
-        // 2. Flush active memtable if non-empty.
-        if !self.inner.memtable.borrow().is_empty() {
-            self.flush().await?;
+        let mut failure = None;
+        if !was_poisoned
+            && !self.inner.memtable.borrow().is_empty()
+            && let Err(error) = self.flush_inner().await
+        {
+            self.inner.record_failure(&error);
+            failure = Some(error);
         }
 
-        // 3. Shut down dispatcher (waits for in-flight tasks to finish).
         let dispatcher = self.inner.dispatcher.borrow_mut().take();
-        if let Some(dispatcher) = dispatcher {
-            dispatcher
-                .join()
-                .await
-                .map_err(|e| Error::Io { source: e })?;
+        if let Some(dispatcher) = dispatcher
+            && let Err(source) = dispatcher.join().await
+        {
+            let error = Error::Io { source };
+            self.inner.record_failure(&error);
+            if failure.is_none() {
+                failure = Some(error);
+            }
         }
 
-        // 4. Take ownership of WAL to drop it (closes the file).
         let _ = self.inner.wal.borrow_mut().take();
 
-        // 5. Sync and drop the manifest.
         let manifest = self.inner.manifest.borrow_mut().take();
-        if let Some(manifest) = manifest {
-            manifest.sync().await?;
-            // Drop manifest (closes file).
+        if let Some(mut manifest) = manifest
+            && let Err(source) = manifest.sync().await
+        {
+            let error = Error::from(source);
+            self.inner.record_failure(&error);
+            if failure.is_none() {
+                failure = Some(error);
+            }
         }
 
-        Ok(())
+        if let Err(error) = self.inner.reclaim_obsolete_ssts() {
+            self.inner.record_failure(&error);
+            if failure.is_none() {
+                failure = Some(error);
+            }
+        }
+
+        // The OS lock is released only after every owned writer and worker.
+        let _ = self.inner.lock.borrow_mut().take();
+
+        if was_poisoned {
+            return Ok(());
+        }
+
+        let poisoned = {
+            let lifecycle = self.inner.lifecycle.borrow();
+            matches!(&*lifecycle, Lifecycle::Poisoned(_))
+        };
+        if !poisoned {
+            *self.inner.lifecycle.borrow_mut() = Lifecycle::Closed;
+        }
+
+        if let Some(error) = failure {
+            Err(error)
+        } else {
+            Ok(())
+        }
+    }
+}
+
+type VersionedRecord = (SequenceNumber, ValueType, Vec<u8>);
+
+fn newest_memtable_record(
+    memtable: &MemTable,
+    key: &[u8],
+    sequence: SequenceNumber,
+) -> Option<VersionedRecord> {
+    let mut iter = memtable.iter();
+    while let Some((internal_key, value)) = iter.next_entry() {
+        match internal_key.user_key.as_slice().cmp(key) {
+            std::cmp::Ordering::Less => continue,
+            std::cmp::Ordering::Greater => return None,
+            std::cmp::Ordering::Equal if internal_key.sequence > sequence => continue,
+            std::cmp::Ordering::Equal => {
+                return Some((
+                    internal_key.sequence,
+                    internal_key.value_type,
+                    value.to_vec(),
+                ));
+            }
+        }
+    }
+    None
+}
+
+fn retain_newer_record(current: &mut Option<VersionedRecord>, candidate: Option<VersionedRecord>) {
+    let Some(candidate) = candidate else {
+        return;
+    };
+    if current
+        .as_ref()
+        .is_none_or(|(sequence, ..)| candidate.0 > *sequence)
+    {
+        *current = Some(candidate);
+    }
+}
+
+/// Build a bounded iterator from a pinned sequence, version, and memtable set.
+///
+/// Sources are bounded before they enter the merge iterator. SSTables with
+/// disjoint user-key ranges are not opened.
+pub(crate) async fn build_iterator(
+    inner: &Rc<DbInner>,
+    version: &Version,
+    sequence: SequenceNumber,
+    memtable: Rc<MemTable>,
+    imm_memtable: Option<Rc<MemTable>>,
+    start: Option<&[u8]>,
+    end: Option<&[u8]>,
+) -> Result<crate::db_iter::DbIterator, Error> {
+    for bound in [start, end].into_iter().flatten() {
+        check_size(
+            Limit::UserKeyBytes,
+            bound.len(),
+            inner.options.max_user_key_bytes,
+        )?;
+    }
+    let guard = crate::db_iter::CursorGuard::acquire(inner, inner.options.max_live_cursors)?;
+    if start.zip(end).is_some_and(|(start, end)| start >= end) {
+        return Ok(crate::db_iter::DbIterator::bounded(
+            crate::merge_iter::MergeIterator::new(Vec::new()),
+            sequence,
+            start.map(<[u8]>::to_vec),
+            end.map(<[u8]>::to_vec),
+        )
+        .with_guard(guard));
+    }
+
+    let lower = start.map(|start| InternalKey::lookup_key(start.to_vec(), sequence));
+    let mut sources = Vec::new();
+    sources.push(crate::merge_iter::IterSource::MemTable(
+        crate::merge_iter::MemTableIteratorAdapter::bounded(
+            memtable,
+            lower.clone(),
+            end.map(<[u8]>::to_vec),
+        ),
+    ));
+    if let Some(memtable) = imm_memtable {
+        sources.push(crate::merge_iter::IterSource::MemTable(
+            crate::merge_iter::MemTableIteratorAdapter::bounded(
+                memtable,
+                lower.clone(),
+                end.map(<[u8]>::to_vec),
+            ),
+        ));
+    }
+
+    for level in &version.levels {
+        for meta in level {
+            let after_start =
+                start.is_none_or(|start| meta.largest_key.user_key.as_slice() >= start);
+            let before_end = end.is_none_or(|end| meta.smallest_key.user_key.as_slice() < end);
+            if !after_start || !before_end {
+                continue;
+            }
+
+            let reader = inner.table_cache.get_reader(meta.file_number).await?;
+            sources.push(crate::merge_iter::IterSource::SsTable(
+                crate::iter::SsTableIter::bounded(reader, lower.as_ref(), end),
+            ));
+        }
+    }
+
+    let merge = crate::merge_iter::MergeIterator::new(sources);
+    Ok(crate::db_iter::DbIterator::bounded(
+        merge,
+        sequence,
+        start.map(<[u8]>::to_vec),
+        end.map(<[u8]>::to_vec),
+    )
+    .with_guard(guard))
+}
+
+fn wal_u32_limit() -> usize {
+    usize::try_from(u32::MAX).unwrap_or(usize::MAX)
+}
+
+fn allocation_limit() -> usize {
+    usize::try_from(isize::MAX).unwrap_or(usize::MAX)
+}
+
+fn check_size(resource: Limit, actual: usize, limit: usize) -> Result<(), Error> {
+    if actual > limit {
+        return Err(Error::InvalidSize {
+            resource,
+            actual,
+            limit,
+        });
+    }
+    Ok(())
+}
+
+fn check_count(resource: Limit, actual: usize, limit: usize) -> Result<(), Error> {
+    if actual > limit {
+        return Err(Error::ResourceExhausted {
+            resource,
+            actual,
+            limit,
+        });
+    }
+    Ok(())
+}
+
+fn validate_options(options: &Options) -> Result<(), Error> {
+    let wal_limit = wal_u32_limit();
+    check_size(Limit::UserKeyBytes, options.max_user_key_bytes, wal_limit)?;
+    check_size(Limit::ValueBytes, options.max_value_bytes, wal_limit)?;
+    check_count(Limit::BatchEntries, options.max_batch_entries, wal_limit)?;
+    check_size(
+        Limit::BatchBytes,
+        options.max_batch_bytes,
+        allocation_limit(),
+    )
+}
+fn missing_directory_parents(path: &Path) -> Vec<PathBuf> {
+    let mut parents = Vec::new();
+    let mut child = path;
+    while !child.exists() {
+        let Some(parent) = child.parent() else {
+            break;
+        };
+        if parent.as_os_str().is_empty() {
+            parents.push(PathBuf::from("."));
+            break;
+        }
+        parents.push(parent.to_path_buf());
+        child = parent;
+    }
+    parents
+}
+
+fn ensure_format_version(db_path: &Path) -> Result<(), Error> {
+    let path = db_path.join(FORMAT_FILE);
+    match std::fs::File::open(&path) {
+        Ok(mut file) => {
+            let len = file
+                .metadata()
+                .map_err(|source| Error::Io { source })?
+                .len();
+            if len != 8 {
+                return Err(Error::Corruption {
+                    message: format!("invalid database format marker length {len}"),
+                });
+            }
+
+            let mut data = [0_u8; 8];
+            file.read_exact(&mut data)
+                .map_err(|source| Error::Io { source })?;
+            if &data[..4] != FORMAT_MAGIC {
+                return Err(Error::Corruption {
+                    message: "invalid database format marker".to_string(),
+                });
+            }
+            let found = u32::from_le_bytes([data[4], data[5], data[6], data[7]]);
+            if found != FORMAT_VERSION {
+                return Err(Error::UnsupportedFormatVersion {
+                    found,
+                    max_supported: FORMAT_VERSION,
+                });
+            }
+            Ok(())
+        }
+        Err(source) if source.kind() == std::io::ErrorKind::NotFound => {
+            let mut file = std::fs::OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .open(path)
+                .map_err(|source| Error::Io { source })?;
+            file.write_all(FORMAT_MAGIC)
+                .and_then(|()| file.write_all(&FORMAT_VERSION.to_le_bytes()))
+                .and_then(|()| file.sync_all())
+                .map_err(|source| Error::Io { source })
+        }
+        Err(source) => Err(Error::Io { source }),
     }
 }
 
@@ -975,6 +1709,14 @@ fn wal_path(db_path: &Path, file_number: u64) -> PathBuf {
 /// Format an SSTable file path.
 fn sst_path(db_path: &Path, file_number: u64) -> PathBuf {
     db_path.join(format!("{:06}.sst", file_number))
+}
+
+fn remove_if_exists(path: &Path) -> Result<(), Error> {
+    match crate::io::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(source) if source.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(source) => Err(Error::Io { source }),
+    }
 }
 
 /// Allocate the next file number from `DbInner`.
@@ -1071,10 +1813,10 @@ fn cleanup_orphans(db_path: &Path, version: &Version) -> Result<(), Error> {
 
         match ext {
             "sst" if !live_sst_numbers.contains(&file_number) => {
-                let _ = std::fs::remove_file(&path);
+                remove_if_exists(&path)?;
             }
             "wal" if !live_wal_numbers.contains(&file_number) => {
-                let _ = std::fs::remove_file(&path);
+                remove_if_exists(&path)?;
             }
             _ => {}
         }
@@ -1086,6 +1828,7 @@ fn cleanup_orphans(db_path: &Path, version: &Version) -> Result<(), Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::transaction::{CommitError, ExpectedVersion};
 
     /// Create a unique temp directory for a test.
     fn test_dir(name: &str) -> PathBuf {
@@ -1103,6 +1846,12 @@ mod tests {
         // Should be able to get a non-existent key.
         let result = db.get(b"nonexistent").await.unwrap();
         assert_eq!(result, None);
+        let marker = std::fs::read(dir.join(FORMAT_FILE)).unwrap();
+        assert_eq!(&marker[..4], FORMAT_MAGIC);
+        assert_eq!(
+            u32::from_le_bytes([marker[4], marker[5], marker[6], marker[7]]),
+            FORMAT_VERSION
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1220,10 +1969,20 @@ mod tests {
     async fn empty_batch_is_noop() {
         let dir = test_dir("empty_batch");
         let db = Db::open(&dir, Options::default()).await.unwrap();
+        let sequence = db.inner.last_sequence.get();
+        let wal_len = std::fs::metadata(wal_path(&dir, db.inner.version.borrow().log_number))
+            .unwrap()
+            .len();
 
-        let batch = WriteBatch::new();
-        db.write(batch).await.unwrap();
+        db.write(WriteBatch::new()).await.unwrap();
 
+        assert_eq!(db.inner.last_sequence.get(), sequence);
+        assert_eq!(
+            std::fs::metadata(wal_path(&dir, db.inner.version.borrow().log_number,))
+                .unwrap()
+                .len(),
+            wal_len
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1258,6 +2017,506 @@ mod tests {
         assert!(db.inner.wal.borrow().is_none());
         assert!(db.inner.manifest.borrow().is_none());
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[compio::test]
+    async fn snapshot_and_iterator_pin_compacted_sstable() {
+        let dir = test_dir("pinned_compaction");
+        let options = Options {
+            l0_compaction_trigger: 2,
+            ..Options::default()
+        };
+        let db = Db::open(&dir, options).await.unwrap();
+
+        db.put(b"key", b"old").await.unwrap();
+        db.flush().await.unwrap();
+        let old_file_number = db.inner.version.borrow().levels[0][0].file_number;
+        let old_path = sst_path(&dir, old_file_number);
+
+        let snapshot = db.snapshot().unwrap();
+        let mut cursor = db.iter().await.unwrap();
+
+        db.put(b"key", b"new").await.unwrap();
+        db.flush().await.unwrap();
+
+        assert!(old_path.exists(), "compaction removed a pinned SSTable");
+        assert_eq!(snapshot.get(b"key").await.unwrap(), Some(b"old".to_vec()));
+        assert!(cursor.next().await.unwrap());
+        assert_eq!(cursor.key(), b"key");
+        assert_eq!(cursor.value(), b"old");
+
+        drop(snapshot);
+        assert_eq!(db.inner.reclaim_obsolete_ssts().unwrap(), 0);
+        assert!(old_path.exists(), "iterator pin did not retain SSTable");
+
+        drop(cursor);
+        assert!(!old_path.exists());
+        assert_eq!(db.inner.obsolete_ssts.borrow().pending_len(), 0);
+
+        db.close().await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[compio::test]
+    async fn range_bounds_versions_and_tombstones_in_memtable() {
+        let dir = test_dir("range_memtable");
+        let db = Db::open(&dir, Options::default()).await.unwrap();
+
+        let mut empty = db.iter().await.unwrap();
+        assert!(!empty.next().await.unwrap());
+
+        db.put(b"a", b"a1").await.unwrap();
+        db.put(b"b", b"b1").await.unwrap();
+        db.put(b"b", b"b2").await.unwrap();
+        db.put(b"c", b"c1").await.unwrap();
+        db.delete(b"c").await.unwrap();
+        db.put(b"d", b"d1").await.unwrap();
+
+        let mut equal = db.range(b"b", b"b").await.unwrap();
+        assert!(!equal.next().await.unwrap());
+
+        let mut range = db.range(b"b", b"d").await.unwrap();
+        assert!(range.next().await.unwrap());
+        assert_eq!(range.key(), b"b");
+        assert_eq!(range.value(), b"b2");
+        assert!(!range.next().await.unwrap());
+
+        db.close().await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[compio::test]
+    async fn range_merges_memtable_and_sstable_with_source_bounds() {
+        let dir = test_dir("range_mixed");
+        let db = Db::open(&dir, Options::default()).await.unwrap();
+
+        db.put(b"a", b"sst-a").await.unwrap();
+        db.put(b"c", b"sst-c").await.unwrap();
+        db.put(b"e", b"sst-e").await.unwrap();
+        db.flush().await.unwrap();
+        db.put(b"b", b"mem-b").await.unwrap();
+        db.delete(b"c").await.unwrap();
+        db.put(b"d", b"mem-d").await.unwrap();
+
+        let mut range = db.range(b"b", b"e").await.unwrap();
+        assert!(range.next().await.unwrap());
+        assert_eq!(
+            (range.key(), range.value()),
+            (b"b".as_slice(), b"mem-b".as_slice())
+        );
+        assert!(range.next().await.unwrap());
+        assert_eq!(
+            (range.key(), range.value()),
+            (b"d".as_slice(), b"mem-d".as_slice())
+        );
+        assert!(!range.next().await.unwrap());
+
+        drop(range);
+        db.close().await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[compio::test]
+    async fn range_does_not_open_disjoint_sstables() {
+        let dir = test_dir("range_prunes_sst");
+        let db = Db::open(&dir, Options::default()).await.unwrap();
+
+        db.put(b"a", b"low").await.unwrap();
+        db.flush().await.unwrap();
+        db.put(b"z", b"high").await.unwrap();
+        db.flush().await.unwrap();
+        assert!(db.inner.table_cache.is_empty());
+
+        let mut range = db.range(b"y", b"zz").await.unwrap();
+        assert_eq!(db.inner.table_cache.len(), 1);
+        assert!(range.next().await.unwrap());
+        assert_eq!(range.key(), b"z");
+        assert!(!range.next().await.unwrap());
+
+        drop(range);
+        db.close().await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[compio::test]
+    async fn snapshot_point_and_range_reads_stay_at_one_sequence() {
+        let dir = test_dir("snapshot_range_stability");
+        let db = Db::open(&dir, Options::default()).await.unwrap();
+
+        db.put(b"a", b"old-a").await.unwrap();
+        db.put(b"b", b"old-b").await.unwrap();
+        let snapshot = db.snapshot().unwrap();
+        db.flush().await.unwrap();
+        db.put(b"a", b"new-a").await.unwrap();
+        db.delete(b"b").await.unwrap();
+        db.put(b"c", b"new-c").await.unwrap();
+
+        assert_eq!(snapshot.get(b"a").await.unwrap(), Some(b"old-a".to_vec()));
+        assert_eq!(snapshot.get(b"b").await.unwrap(), Some(b"old-b".to_vec()));
+        assert_eq!(snapshot.get(b"c").await.unwrap(), None);
+
+        let mut range = snapshot.range(b"a", b"c").await.unwrap();
+        assert!(range.next().await.unwrap());
+        assert_eq!(
+            (range.key(), range.value()),
+            (b"a".as_slice(), b"old-a".as_slice())
+        );
+        assert!(range.next().await.unwrap());
+        assert_eq!(
+            (range.key(), range.value()),
+            (b"b".as_slice(), b"old-b".as_slice())
+        );
+        assert!(!range.next().await.unwrap());
+
+        drop(range);
+        drop(snapshot);
+        db.close().await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[compio::test]
+    async fn write_limits_accept_boundary_and_reject_one_over_without_publication() {
+        let dir = test_dir("write_limits");
+        let options = Options {
+            max_user_key_bytes: 3,
+            max_value_bytes: 4,
+            max_batch_entries: 2,
+            max_batch_bytes: 28,
+            ..Options::default()
+        };
+        let db = Db::open(&dir, options).await.unwrap();
+
+        // The one-entry WAL payload is 12 + 9 + 3 + 4 = 28 bytes.
+        db.put(b"key", b"1234").await.unwrap();
+        let sequence = db.inner.last_sequence.get();
+
+        let error = db.put(b"four", b"x").await.unwrap_err();
+        assert!(matches!(
+            error,
+            Error::InvalidSize {
+                resource: Limit::UserKeyBytes,
+                actual: 4,
+                limit: 3,
+            }
+        ));
+        assert_eq!(db.inner.last_sequence.get(), sequence);
+
+        let error = db.put(b"new", b"12345").await.unwrap_err();
+        assert!(matches!(
+            error,
+            Error::InvalidSize {
+                resource: Limit::ValueBytes,
+                actual: 5,
+                limit: 4,
+            }
+        ));
+        assert_eq!(db.inner.last_sequence.get(), sequence);
+        assert_eq!(db.get(b"new").await.unwrap(), None);
+
+        let mut too_many = WriteBatch::new();
+        too_many.put(b"a", b"");
+        too_many.put(b"b", b"");
+        too_many.put(b"c", b"");
+        let error = db.write(too_many).await.unwrap_err();
+        assert!(matches!(
+            error,
+            Error::ResourceExhausted {
+                resource: Limit::BatchEntries,
+                actual: 3,
+                limit: 2,
+            }
+        ));
+        assert_eq!(db.inner.last_sequence.get(), sequence);
+
+        let mut too_large = WriteBatch::new();
+        too_large.put(b"a", b"");
+        too_large.put(b"b", b"");
+        let error = db.write(too_large).await.unwrap_err();
+        assert!(matches!(
+            error,
+            Error::InvalidSize {
+                resource: Limit::BatchBytes,
+                actual: 32,
+                limit: 28,
+            }
+        ));
+        assert_eq!(db.inner.last_sequence.get(), sequence);
+        assert_eq!(db.get(b"a").await.unwrap(), None);
+        assert_eq!(db.get(b"b").await.unwrap(), None);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[compio::test]
+    async fn batch_entry_limit_accepts_boundary() {
+        let dir = test_dir("batch_entry_boundary");
+        let options = Options {
+            max_batch_entries: 2,
+            ..Options::default()
+        };
+        let db = Db::open(&dir, options).await.unwrap();
+        let mut batch = WriteBatch::new();
+        batch.put(b"a", b"1");
+        batch.put(b"b", b"2");
+
+        db.write(batch).await.unwrap();
+
+        assert_eq!(db.get(b"a").await.unwrap(), Some(b"1".to_vec()));
+        assert_eq!(db.get(b"b").await.unwrap(), Some(b"2".to_vec()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[compio::test]
+    async fn sequence_maximum_rejects_next_batch_without_publication() {
+        let dir = test_dir("sequence_maximum");
+        let db = Db::open(&dir, Options::default()).await.unwrap();
+        db.inner.last_sequence.set(SequenceNumber::MAX);
+
+        let error = db.put(b"key", b"value").await.unwrap_err();
+
+        assert!(matches!(
+            error,
+            Error::SequenceExhausted {
+                last: SequenceNumber::MAX,
+                requested: 1,
+                max: SequenceNumber::MAX,
+            }
+        ));
+        assert_eq!(db.inner.last_sequence.get(), SequenceNumber::MAX);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[compio::test]
+    async fn unknown_format_version_is_rejected_before_open() {
+        let dir = test_dir("unknown_format");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut marker = Vec::from(FORMAT_MAGIC.as_slice());
+        marker.extend_from_slice(&(FORMAT_VERSION + 1).to_le_bytes());
+        std::fs::write(dir.join(FORMAT_FILE), marker).unwrap();
+
+        let error = Db::open(&dir, Options::default()).await.unwrap_err();
+
+        assert!(matches!(
+            error,
+            Error::UnsupportedFormatVersion {
+                found,
+                max_supported,
+            } if found == FORMAT_VERSION + 1 && max_supported == FORMAT_VERSION
+        ));
+        assert!(!dir.join("MANIFEST").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[compio::test]
+    async fn fresh_manifest_rename_failure_is_retryable() {
+        let dir = test_dir("fresh_rename_failure");
+        crate::io::fault::fail_next_rename();
+
+        let error = Db::open(&dir, Options::default()).await.unwrap_err();
+        assert!(matches!(error, Error::Io { .. }));
+        assert!(!dir.join("MANIFEST").exists());
+        assert!(dir.join("MANIFEST.tmp").exists());
+
+        let db = Db::open(&dir, Options::default()).await.unwrap();
+        assert!(dir.join("MANIFEST").exists());
+        db.close().await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[compio::test]
+    async fn fresh_directory_sync_failure_is_reported() {
+        let dir = test_dir("fresh_directory_sync_failure");
+        crate::io::fault::fail_next_directory_sync();
+
+        let error = Db::open(&dir, Options::default()).await.unwrap_err();
+        assert!(matches!(error, Error::Io { .. }));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[compio::test]
+    async fn stale_creation_delete_failure_is_reported() {
+        let dir = test_dir("stale_creation_delete_failure");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("MANIFEST.tmp"), b"torn").unwrap();
+        crate::io::fault::fail_next_delete();
+
+        let error = Db::open(&dir, Options::default()).await.unwrap_err();
+        assert!(matches!(error, Error::Io { .. }));
+        assert!(dir.join("MANIFEST.tmp").exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[compio::test]
+    async fn injected_reopen_failure_is_reported() {
+        let dir = test_dir("injected_reopen_failure");
+        let db = Db::open(&dir, Options::default()).await.unwrap();
+        db.close().await.unwrap();
+        drop(db);
+        crate::io::fault::fail_next_reopen();
+
+        let error = Db::open(&dir, Options::default()).await.unwrap_err();
+        assert!(matches!(error, Error::Io { .. }));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[compio::test]
+    async fn failed_wal_commit_poisons_later_access() {
+        let dir = test_dir("poisoned_wal");
+        let db = Db::open(&dir, Options::default()).await.unwrap();
+        crate::wal::fault::fail_next_append();
+
+        let error = db.put(b"key", b"value").await.unwrap_err();
+        assert!(matches!(error, Error::Io { .. }));
+
+        let error = db.get(b"key").await.unwrap_err();
+        assert!(matches!(
+            error,
+            Error::Poisoned { message } if message.contains("injected WAL append failure")
+        ));
+        assert!(matches!(
+            db.write(WriteBatch::new()).await,
+            Err(Error::Poisoned { .. })
+        ));
+
+        db.close().await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[compio::test]
+    async fn failed_wal_sync_never_publishes_batch() {
+        let dir = test_dir("failed_wal_sync");
+        let db = Db::open(&dir, Options::default()).await.unwrap();
+        let sequence = db.inner.last_sequence.get();
+        crate::wal::fault::fail_next_sync();
+
+        let error = db.put(b"key", b"value").await.unwrap_err();
+        assert!(matches!(error, Error::Io { .. }));
+        assert_eq!(db.inner.last_sequence.get(), sequence);
+        assert!(db.inner.memtable.borrow().is_empty());
+
+        db.close().await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[compio::test]
+    async fn storage_full_append_poisons_db_and_recovers_only_prior_durable_data() {
+        let dir = test_dir("storage_full_append");
+        let db = Db::open(&dir, Options::default()).await.unwrap();
+        db.put(b"durable", b"before").await.unwrap();
+        let mut batch = WriteBatch::new();
+        batch.put(b"failed-a", b"one");
+        batch.put(b"failed-b", b"two");
+        crate::wal::fault::fail_next_append_with(std::io::ErrorKind::StorageFull);
+
+        let error = db.write(batch).await.unwrap_err();
+        assert!(matches!(
+            error,
+            Error::Io { source } if source.kind() == std::io::ErrorKind::StorageFull
+        ));
+        assert!(matches!(
+            db.get(b"durable").await,
+            Err(Error::Poisoned { .. })
+        ));
+
+        db.close().await.unwrap();
+        drop(db);
+        let reopened = Db::open(&dir, Options::default()).await.unwrap();
+        assert_eq!(
+            reopened.get(b"durable").await.unwrap().as_deref(),
+            Some(b"before" as &[u8])
+        );
+        assert_eq!(reopened.get(b"failed-a").await.unwrap(), None);
+        assert_eq!(reopened.get(b"failed-b").await.unwrap(), None);
+        reopened.close().await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[compio::test]
+    async fn storage_full_sync_poisons_db_and_discards_entire_transaction() {
+        let dir = test_dir("storage_full_sync");
+        let db = Db::open(&dir, Options::default()).await.unwrap();
+        db.put(b"durable", b"before").await.unwrap();
+        let mut transaction = db.begin(TxnOptions::durable()).unwrap();
+        transaction.put(b"failed-a", b"one", ExpectedVersion::Missing);
+        transaction.put(b"failed-b", b"two", ExpectedVersion::Missing);
+        crate::wal::fault::fail_next_sync_with(std::io::ErrorKind::StorageFull);
+
+        let error = transaction.commit().await.unwrap_err();
+        assert!(matches!(
+            error,
+            CommitError::Storage {
+                source: Error::Io { source },
+            } if source.kind() == std::io::ErrorKind::StorageFull
+        ));
+        assert!(matches!(
+            db.get(b"durable").await,
+            Err(Error::Poisoned { .. })
+        ));
+
+        db.close().await.unwrap();
+        drop(db);
+        let reopened = Db::open(&dir, Options::default()).await.unwrap();
+        assert_eq!(
+            reopened.get(b"durable").await.unwrap().as_deref(),
+            Some(b"before" as &[u8])
+        );
+        assert_eq!(reopened.get(b"failed-a").await.unwrap(), None);
+        assert_eq!(reopened.get(b"failed-b").await.unwrap(), None);
+        reopened.close().await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[compio::test]
+    async fn live_cursor_limit_releases_on_drop() {
+        let dir = test_dir("live_cursor_limit");
+        let options = Options {
+            max_live_cursors: 1,
+            ..Options::default()
+        };
+        let db = Db::open(&dir, options).await.unwrap();
+
+        let first = db.iter().await.unwrap();
+        let error = db.iter().await.unwrap_err();
+        assert!(matches!(
+            error,
+            Error::ResourceExhausted {
+                resource: Limit::LiveCursors,
+                actual: 2,
+                limit: 1,
+            }
+        ));
+
+        drop(first);
+        let second = db.iter().await.unwrap();
+        drop(second);
+        db.close().await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[compio::test]
+    async fn range_rejects_oversized_bound_before_reserving_cursor() {
+        let dir = test_dir("range_bound_limit");
+        let options = Options {
+            max_user_key_bytes: 2,
+            ..Options::default()
+        };
+        let db = Db::open(&dir, options).await.unwrap();
+
+        let error = db.range(b"abc", b"z").await.unwrap_err();
+        assert!(matches!(
+            error,
+            Error::InvalidSize {
+                resource: Limit::UserKeyBytes,
+                actual: 3,
+                limit: 2,
+            }
+        ));
+        assert_eq!(db.inner.live_cursors.get(), 0);
+
+        db.close().await.unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

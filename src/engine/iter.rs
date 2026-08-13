@@ -74,6 +74,10 @@ pub struct SsTableIter {
     reader: Rc<SsTableReader>,
     /// Sequential cursor over the index block.
     index_iter: BlockIter,
+    /// Encoded inclusive lower bound, applied to the first data block.
+    lower_bound: Option<Vec<u8>>,
+    /// Exclusive user-key upper bound.
+    end_bound: Option<Vec<u8>>,
     /// Current position within the active data block (or transition state).
     state: IterState,
 }
@@ -91,10 +95,33 @@ impl SsTableIter {
     /// reference count but not performing any I/O until
     /// [`AsyncKvIterator::next`] is first called.
     pub fn new(reader: Rc<SsTableReader>) -> Self {
-        let index_iter = BlockIter::new(reader.index_block());
+        Self::bounded(reader, None, None)
+    }
+
+    /// Create an iterator with an inclusive internal-key lower bound and an
+    /// exclusive user-key upper bound.
+    ///
+    /// The index is positioned at construction time, but the selected data
+    /// block is not read until the first call to [`AsyncKvIterator::next`].
+    pub fn bounded(
+        reader: Rc<SsTableReader>,
+        start: Option<&InternalKey>,
+        end: Option<&[u8]>,
+    ) -> Self {
+        let lower_bound = start.map(|key| {
+            let mut encoded = Vec::with_capacity(key.encoded_len());
+            key.encode_to(&mut encoded);
+            encoded
+        });
+        let mut index_iter = BlockIter::new(reader.index_block());
+        if let Some(lower_bound) = &lower_bound {
+            index_iter.seek(lower_bound);
+        }
         Self {
             reader,
             index_iter,
+            lower_bound,
+            end_bound: end.map(<[u8]>::to_vec),
             state: IterState::Init,
         }
     }
@@ -102,7 +129,7 @@ impl SsTableIter {
     /// Advance the index cursor and load the next data block.
     ///
     /// Returns `Ok(Some(iter))` with a fresh [`BlockIter`] positioned at the
-    /// first entry, or `Ok(None)` when no more data blocks remain.
+    /// lower bound for the first block, or `Ok(None)` when no blocks remain.
     async fn advance_to_next_block(&mut self) -> Result<Option<BlockIter>, SsTableError> {
         // The index block stores (last_key_of_block → encoded BlockHandle).
         let Some((_last_key, handle_bytes)) = self.index_iter.next_entry() else {
@@ -111,7 +138,11 @@ impl SsTableIter {
 
         let (handle, _) = BlockHandle::decode_from(&handle_bytes)?;
         let block = self.reader.read_data_block(handle).await?;
-        Ok(Some(BlockIter::new(&block)))
+        let mut iter = BlockIter::new(&block);
+        if let Some(lower_bound) = self.lower_bound.take() {
+            iter.seek(&lower_bound);
+        }
+        Ok(Some(iter))
     }
 }
 
@@ -143,6 +174,14 @@ impl AsyncKvIterator for SsTableIter {
                                 ),
                             }
                         })?;
+                        if self
+                            .end_bound
+                            .as_ref()
+                            .is_some_and(|end| key.user_key.as_slice() >= end.as_slice())
+                        {
+                            self.state = IterState::Done;
+                            return Ok(None);
+                        }
                         return Ok(Some(Entry { key, value }));
                     }
                     // Current block exhausted — load the next one.
@@ -267,6 +306,42 @@ mod tests {
         }
         assert_eq!(count, n, "all {n} entries should be yielded across blocks");
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[compio::test]
+    async fn sstable_iter_seeks_inclusive_start_and_stops_before_end() {
+        let dir = test_dir("bounded");
+        let path = dir.join("000004.sst");
+        let opts = Options {
+            block_size: 64,
+            ..Options::default()
+        };
+        let mut writer = SsTableWriter::create(&path, &opts).await.unwrap();
+        for i in 0..50 {
+            let key = InternalKey {
+                user_key: format!("key{i:04}").into_bytes(),
+                sequence: SequenceNumber::new(1),
+                value_type: ValueType::Put,
+            };
+            writer.add(&key, b"v").await.unwrap();
+        }
+        writer.finish(4).await.unwrap();
+
+        let reader = Rc::new(SsTableReader::open(&path).await.unwrap());
+        let start = InternalKey::lookup_key(
+            b"key0010".to_vec(),
+            SequenceNumber::new(SequenceNumber::MAX),
+        );
+        let mut iter = SsTableIter::bounded(reader, Some(&start), Some(b"key0020"));
+        let mut keys = Vec::new();
+        while let Some(entry) = iter.next().await.unwrap() {
+            keys.push(entry.key.user_key);
+        }
+
+        assert_eq!(keys.len(), 10);
+        assert_eq!(keys.first().unwrap().as_slice(), b"key0010");
+        assert_eq!(keys.last().unwrap().as_slice(), b"key0019");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

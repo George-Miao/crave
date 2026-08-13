@@ -101,11 +101,6 @@ impl MemTable {
         self.approximate_size.get()
     }
 
-    /// Returns the number of entries in the memtable.
-    pub fn len(&self) -> usize {
-        self.entries.len()
-    }
-
     /// Returns `true` if the memtable contains no entries.
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
@@ -262,16 +257,11 @@ mod tests {
     }
 
     #[test]
-    fn len_and_is_empty() {
+    fn is_empty_reflects_inserts() {
         let mt = MemTable::new();
         assert!(mt.is_empty());
-        assert_eq!(mt.len(), 0);
 
         mt.insert(make_key(b"a", 1, ValueType::Put), b"v".to_vec());
         assert!(!mt.is_empty());
-        assert_eq!(mt.len(), 1);
-
-        mt.insert(make_key(b"b", 2, ValueType::Put), b"v".to_vec());
-        assert_eq!(mt.len(), 2);
     }
 }

@@ -9,14 +9,17 @@ use bytes::Bytes;
 
 use crate::error::DecodeError;
 
+/// Order-preserving internal-key encoding version.
+const INTERNAL_KEY_ENCODING_V1: &[u8; 4] = b"CRK\x01";
+
 /// Sequence number for MVCC ordering.
 ///
 /// Monotonically increasing, assigned on each write. Uses `NonZero<u64>` for
 /// niche optimization (`Option<SequenceNumber>` is 8 bytes). Sequence numbers
 /// start at 1; 0 is reserved as the niche.
 ///
-/// The on-disk trailer encodes the sequence in 56 bits (`seq << 8 | val_type`),
-/// so the maximum valid sequence number is 2^56 − 1 (~7.2 × 10^16).
+/// The ordered on-disk trailer stores the complement of the 56-bit sequence
+/// number so bytewise comparison places newer versions first.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct SequenceNumber(NonZero<u64>);
 
@@ -69,6 +72,17 @@ pub enum ValueType {
     ///
     /// Must remain the highest-valued variant so the seek lands correctly.
     Seek   = 255,
+}
+
+impl ValueType {
+    /// Return the stable persisted discriminant.
+    pub fn to_u8(self) -> u8 {
+        match self {
+            Self::Put => 1,
+            Self::Delete => 2,
+            Self::Seek => 255,
+        }
+    }
 }
 
 impl TryFrom<u8> for ValueType {
@@ -129,73 +143,106 @@ impl InternalKey {
         }
     }
 
-    /// Encode the 8-byte trailer: `(sequence << 8) | (value_type as u64)`.
-    pub fn encode_trailer(&self) -> u64 {
-        (self.sequence.get() << 8) | (self.value_type as u64)
-    }
-
-    /// Decode a trailer into its sequence number and value type components.
+    /// Returns the encoded length in bytes.
     ///
-    /// # Errors
-    ///
-    /// Returns [`DecodeError`] if the sequence number is zero, exceeds the
-    /// 56-bit maximum, or the value type discriminant is invalid.
-    pub fn decode_trailer(trailer: u64) -> Result<(SequenceNumber, ValueType), DecodeError> {
-        let seq_raw = trailer >> 8;
-        let vt_raw = (trailer & 0xFF) as u8;
-
-        if seq_raw == 0 {
-            return Err(DecodeError::ZeroSequence);
-        }
-        if seq_raw > SequenceNumber::MAX {
-            return Err(DecodeError::SequenceOverflow {
-                value: seq_raw,
-                max: SequenceNumber::MAX,
-            });
-        }
-
-        let seq = SequenceNumber::new(seq_raw);
-        let vt = ValueType::try_from(vt_raw)?;
-        Ok((seq, vt))
-    }
-
-    /// Returns the encoded length in bytes: user_key length + 8 (trailer).
+    /// The format starts with a version marker. Zero bytes in the user key are
+    /// escaped, then a two-byte terminator and an eight-byte ordered trailer
+    /// are appended.
     pub fn encoded_len(&self) -> usize {
-        self.user_key.len() + 8
+        self.user_key.len()
+            + self.user_key.iter().filter(|&&byte| byte == 0).count()
+            + INTERNAL_KEY_ENCODING_V1.len()
+            + 10
     }
 
-    /// Encode this internal key by appending user_key bytes followed by the
-    /// 8-byte little-endian trailer to `buf`.
+    /// Encode this internal key into its order-preserving on-disk form.
+    ///
+    /// The encoding starts with a fixed version marker. User-key zero bytes are
+    /// escaped as `00 FF` and the key ends in `00 00`. The trailer stores the
+    /// complemented sequence and value type in big-endian order. The resulting
+    /// byte order is identical to [`Self::cmp`].
     pub fn encode_to(&self, buf: &mut Vec<u8>) {
         buf.reserve(self.encoded_len());
-        buf.extend_from_slice(&self.user_key);
-        buf.extend_from_slice(&self.encode_trailer().to_le_bytes());
+        buf.extend_from_slice(INTERNAL_KEY_ENCODING_V1);
+        for &byte in &self.user_key {
+            buf.push(byte);
+            if byte == 0 {
+                buf.push(0xFF);
+            }
+        }
+        buf.extend_from_slice(&[0, 0]);
+
+        let ordered_sequence = SequenceNumber::MAX - self.sequence.get();
+        let ordered_value_type = u8::MAX - self.value_type.to_u8();
+        let ordered_trailer = (ordered_sequence << 8) | u64::from(ordered_value_type);
+        buf.extend_from_slice(&ordered_trailer.to_be_bytes());
     }
 
     /// Decode an internal key from a byte slice produced by
     /// [`Self::encode_to`].
     ///
+    /// The former unversioned, unescaped, little-endian representation is
+    /// incompatible and is explicitly rejected.
+    ///
     /// # Errors
     ///
-    /// Returns [`DecodeError`] if the buffer is too short or contains invalid
-    /// trailer data.
+    /// Returns [`DecodeError`] if the buffer is too short, has an unsupported
+    /// encoding version, does not contain a valid ordered user-key encoding, or
+    /// contains invalid trailer data.
     pub fn decode_from(buf: &[u8]) -> Result<Self, DecodeError> {
-        if buf.len() < 8 {
+        const MIN_ENCODED_LEN: usize = INTERNAL_KEY_ENCODING_V1.len() + 10;
+        const TRAILER_LEN: usize = 8;
+
+        if buf.len() < MIN_ENCODED_LEN {
             return Err(DecodeError::BufferTooShort {
-                expected: 8,
+                expected: MIN_ENCODED_LEN,
                 actual: buf.len(),
             });
         }
 
-        let trailer_start = buf.len() - 8;
-        let user_key = buf[..trailer_start].to_vec();
-        let trailer = u64::from_le_bytes(
-            buf[trailer_start..]
-                .try_into()
-                .expect("slice is exactly 8 bytes"),
-        );
+        if !buf.starts_with(INTERNAL_KEY_ENCODING_V1) {
+            return Err(DecodeError::InvalidValueType { value: buf[0] });
+        }
 
-        let (sequence, value_type) = Self::decode_trailer(trailer)?;
+        let trailer_start = buf.len() - TRAILER_LEN;
+        let encoded_user_key = &buf[INTERNAL_KEY_ENCODING_V1.len()..trailer_start];
+        if !encoded_user_key.ends_with(&[0, 0]) {
+            return Err(DecodeError::InvalidValueType {
+                value: encoded_user_key[encoded_user_key.len() - 1],
+            });
+        }
+
+        let mut user_key = Vec::with_capacity(encoded_user_key.len() - 2);
+        let mut offset = 0;
+        while offset < encoded_user_key.len() - 2 {
+            let byte = encoded_user_key[offset];
+            if byte != 0 {
+                user_key.push(byte);
+                offset += 1;
+                continue;
+            }
+
+            if encoded_user_key[offset + 1] != 0xFF {
+                return Err(DecodeError::InvalidValueType {
+                    value: encoded_user_key[offset + 1],
+                });
+            }
+            user_key.push(0);
+            offset += 2;
+        }
+
+        let mut trailer_bytes = [0; TRAILER_LEN];
+        trailer_bytes.copy_from_slice(&buf[trailer_start..]);
+        let ordered_trailer = u64::from_be_bytes(trailer_bytes);
+        let ordered_sequence = ordered_trailer >> 8;
+        let sequence_raw = SequenceNumber::MAX - ordered_sequence;
+        if sequence_raw == 0 {
+            return Err(DecodeError::ZeroSequence);
+        }
+        let sequence = SequenceNumber::new(sequence_raw);
+        let ordered_value_type = ordered_trailer.to_be_bytes()[TRAILER_LEN - 1];
+        let value_type = ValueType::try_from(u8::MAX - ordered_value_type)?;
+
         Ok(Self {
             user_key,
             sequence,
@@ -235,6 +282,27 @@ pub enum CompressionType {
 /// Database configuration.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Options {
+    /// Maximum size of one user key in bytes. Default: 1 MiB.
+    pub max_user_key_bytes: usize,
+
+    /// Maximum size of one value in bytes. Default: 64 MiB.
+    pub max_value_bytes: usize,
+
+    /// Maximum number of entries in one atomic write batch. Default: 100,000.
+    pub max_batch_entries: usize,
+
+    /// Maximum encoded size of one atomic write batch. Default: 64 MiB.
+    pub max_batch_bytes: usize,
+
+    /// Maximum number of point-in-time snapshots held at once. Default: 1024.
+    pub max_live_snapshots: usize,
+
+    /// Maximum number of database cursors held at once. Default: 1024.
+    pub max_live_cursors: usize,
+
+    /// Maximum bytes staged by one transaction before commit. Default: 64 MiB.
+    pub max_transaction_staged_bytes: usize,
+
     /// Maximum size of a single memtable before flushing (bytes). Default: 64
     /// MiB.
     pub memtable_size: usize,
@@ -271,7 +339,16 @@ pub struct Options {
 
 impl Default for Options {
     fn default() -> Self {
+        const MIB: usize = 1024 * 1024;
+
         Self {
+            max_user_key_bytes: MIB,
+            max_value_bytes: 64 * MIB,
+            max_batch_entries: 100_000,
+            max_batch_bytes: 64 * MIB,
+            max_live_snapshots: 1024,
+            max_live_cursors: 1024,
+            max_transaction_staged_bytes: 64 * MIB,
             memtable_size: 64 * 1024 * 1024,
             block_size: 4 * 1024,
             bloom_bits_per_key: 10,
@@ -422,7 +499,7 @@ mod tests {
 
         let mut buf = Vec::new();
         key.encode_to(&mut buf);
-        assert_eq!(buf.len(), 8);
+        assert_eq!(buf.len(), 14);
 
         let decoded = InternalKey::decode_from(&buf).unwrap();
         assert_eq!(decoded, key);
@@ -435,10 +512,70 @@ mod tests {
         assert!(matches!(
             result,
             Err(DecodeError::BufferTooShort {
-                expected: 8,
+                expected: 14,
                 actual: 7
             })
         ));
+    }
+
+    #[test]
+    fn encoded_order_matches_internal_key_order() {
+        let user_keys = [
+            Vec::new(),
+            vec![0],
+            vec![0, 0],
+            b"a".to_vec(),
+            b"a\0".to_vec(),
+            b"a\0b".to_vec(),
+            b"aa".to_vec(),
+            vec![0x7F],
+            vec![0xFF],
+            vec![0xFF, 0],
+        ];
+        let sequences = [1, 2, 255, 256, 65_535, SequenceNumber::MAX];
+        let value_types = [ValueType::Put, ValueType::Delete, ValueType::Seek];
+
+        let mut keys = Vec::new();
+        for user_key in user_keys {
+            for sequence in sequences {
+                for value_type in value_types {
+                    keys.push(InternalKey {
+                        user_key: user_key.clone(),
+                        sequence: SequenceNumber::new(sequence),
+                        value_type,
+                    });
+                }
+            }
+        }
+        keys.push(keys[7].clone());
+        keys.push(keys[7].clone());
+
+        let mut expected = keys.clone();
+        expected.sort();
+
+        let mut encoded: Vec<Vec<u8>> = keys
+            .iter()
+            .map(|key| {
+                let mut bytes = Vec::new();
+                key.encode_to(&mut bytes);
+                bytes
+            })
+            .collect();
+        encoded.sort();
+        let decoded: Vec<InternalKey> = encoded
+            .iter()
+            .map(|bytes| InternalKey::decode_from(bytes).unwrap())
+            .collect();
+
+        assert_eq!(decoded, expected);
+    }
+
+    #[test]
+    fn legacy_little_endian_internal_key_is_rejected() {
+        let mut legacy = b"legacy".to_vec();
+        legacy.extend_from_slice(&((7_u64 << 8) | 1).to_le_bytes());
+
+        assert!(InternalKey::decode_from(&legacy).is_err());
     }
 
     // -- lookup_key --
@@ -456,6 +593,13 @@ mod tests {
     #[test]
     fn options_default_values() {
         let opts = Options::default();
+        assert_eq!(opts.max_user_key_bytes, 1024 * 1024);
+        assert_eq!(opts.max_value_bytes, 64 * 1024 * 1024);
+        assert_eq!(opts.max_batch_entries, 100_000);
+        assert_eq!(opts.max_batch_bytes, 64 * 1024 * 1024);
+        assert_eq!(opts.max_live_snapshots, 1024);
+        assert_eq!(opts.max_live_cursors, 1024);
+        assert_eq!(opts.max_transaction_staged_bytes, 64 * 1024 * 1024);
         assert_eq!(opts.memtable_size, 64 * 1024 * 1024);
         assert_eq!(opts.block_size, 4 * 1024);
         assert_eq!(opts.bloom_bits_per_key, 10);

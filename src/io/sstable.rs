@@ -29,8 +29,67 @@ use crate::{
     varint::{decode_varint, encode_varint},
 };
 
-/// Magic number identifying a valid SSTable footer.
-const FOOTER_MAGIC: u64 = 0x11_45_14_19_19_81_00_00;
+#[cfg(test)]
+pub(crate) mod fault {
+    use std::cell::Cell;
+
+    thread_local! {
+        static WRITE: Cell<bool> = const { Cell::new(false) };
+        static SYNC: Cell<bool> = const { Cell::new(false) };
+    }
+
+    /// Fail the next SSTable write on this test thread.
+    pub(crate) fn fail_next_write() {
+        WRITE.with(|fail| fail.set(true));
+    }
+
+    /// Fail the next SSTable contents sync on this test thread.
+    pub(crate) fn fail_next_sync() {
+        SYNC.with(|fail| fail.set(true));
+    }
+
+    pub(super) fn take_write() -> bool {
+        WRITE.with(|fail| fail.replace(false))
+    }
+
+    pub(super) fn take_sync() -> bool {
+        SYNC.with(|fail| fail.replace(false))
+    }
+}
+
+fn injected_write_failure() -> bool {
+    #[cfg(test)]
+    {
+        fault::take_write()
+    }
+    #[cfg(not(test))]
+    {
+        false
+    }
+}
+
+fn injected_sync_failure() -> bool {
+    #[cfg(test)]
+    {
+        fault::take_sync()
+    }
+    #[cfg(not(test))]
+    {
+        false
+    }
+}
+
+fn injected_io_error(operation: &'static str) -> SsTableError {
+    SsTableError::Io {
+        source: std::io::Error::other(format!("injected SSTable {operation} failure")),
+    }
+}
+
+/// Magic number identifying SSTables with order-preserving internal keys.
+///
+/// The prior magic is intentionally not accepted because its little-endian
+/// internal-key encoding did not match [`InternalKey`] ordering.
+const FOOTER_MAGIC: u64 = 0x11_45_14_19_19_81_00_01;
 
 /// Footer size in bytes.
 const FOOTER_SIZE: usize = 40;
@@ -218,10 +277,10 @@ impl SsTableWriter {
         if self.pending_index_entry {
             let mut handle_buf = Vec::new();
             self.pending_handle.encode_to(&mut handle_buf);
-            // Use the last key of the previous block with a maximal trailer as
-            // the index entry key. This ensures any lookup key for entries in
-            // that block (regardless of value_type) will be <= this index key
-            // in bytewise comparison.
+            // The exact last key is the bytewise upper bound of the previous
+            // block. This is important when versions of one user key span data
+            // blocks: an older lookup must advance past blocks containing only
+            // newer versions.
             let index_key = make_index_key(&self.last_key);
             self.index_block.add(&index_key, &handle_buf);
             self.pending_index_entry = false;
@@ -251,10 +310,9 @@ impl SsTableWriter {
         Ok(())
     }
 
-    /// Finish writing the SSTable. Flushes remaining data, writes metadata
-    /// blocks and footer.
-    ///
-    /// Returns metadata about the completed SSTable.
+    /// Finish writing the SSTable. Flushes remaining data, writes metadata and
+    /// the footer, then syncs all file contents before returning metadata that
+    /// can be published in the manifest.
     ///
     /// # Errors
     ///
@@ -308,6 +366,16 @@ impl SsTableWriter {
         self.write_raw(&footer).await?;
 
         let file_size = self.offset;
+
+        // The table must be durable before its metadata can be published in
+        // the manifest.
+        if injected_sync_failure() {
+            return Err(injected_io_error("sync"));
+        }
+        self.file
+            .sync_data()
+            .await
+            .map_err(|source| SsTableError::Io { source })?;
 
         // Decode first and last keys.
         let first_key_bytes = self.first_key.ok_or_else(|| SsTableError::Corruption {
@@ -373,6 +441,9 @@ impl SsTableWriter {
 
     /// Write raw bytes at the current offset and advance.
     async fn write_raw(&mut self, data: &[u8]) -> Result<(), SsTableError> {
+        if injected_write_failure() {
+            return Err(injected_io_error("write"));
+        }
         let buf = data.to_vec();
         let len = buf.len() as u64;
         let pos = self.offset;
@@ -676,19 +747,12 @@ impl SsTableReader {
 
 /// Construct an index key from the last key of a data block.
 ///
-/// Replaces the 8-byte trailer with all `0xFF` bytes, ensuring the index key
-/// is bytewise >= any possible lookup key with the same user_key prefix. This
-/// guarantees that seeking for any key that belongs in this block will land on
-/// or before this index entry.
+/// The exact last key is the block's inclusive bytewise upper bound. Using a
+/// maximal trailer here would incorrectly route an older-version lookup to the
+/// first block for a user key even when its visible version is in a later
+/// block.
 fn make_index_key(last_key: &[u8]) -> Vec<u8> {
-    if last_key.len() < 8 {
-        return last_key.to_vec();
-    }
-    let user_key_len = last_key.len() - 8;
-    let mut index_key = Vec::with_capacity(last_key.len());
-    index_key.extend_from_slice(&last_key[..user_key_len]);
-    index_key.extend_from_slice(&[0xFF; 8]);
-    index_key
+    last_key.to_vec()
 }
 
 #[cfg(test)]
@@ -911,6 +975,78 @@ mod tests {
     }
 
     #[compio::test]
+    async fn versions_spanning_blocks_route_by_full_internal_key() {
+        let dir = test_dir("version_block_routing");
+        let path = dir.join("test.sst");
+        let options = Options {
+            block_size: 48,
+            ..Options::default()
+        };
+        let mut writer = SsTableWriter::create(&path, &options).await.unwrap();
+
+        for sequence in (1..=12).rev() {
+            let value = format!("value-{sequence}");
+            writer
+                .add(&put_key(b"same\0key", sequence), value.as_bytes())
+                .await
+                .unwrap();
+        }
+        writer
+            .add(&put_key(b"same\0key-next", 1), b"next")
+            .await
+            .unwrap();
+        writer.finish(1).await.unwrap();
+
+        let reader = SsTableReader::open(&path).await.unwrap();
+        for sequence in 1..=12 {
+            let result = reader.get(&lookup(b"same\0key", sequence)).await.unwrap();
+            assert_eq!(
+                result,
+                LookupResult::Found(format!("value-{sequence}").into_bytes()),
+            );
+        }
+        assert_eq!(
+            reader.get(&lookup(b"same\0key-next", 1)).await.unwrap(),
+            LookupResult::Found(b"next".to_vec()),
+        );
+
+        cleanup(&dir);
+    }
+
+    #[test]
+    fn index_key_is_exact_block_upper_bound() {
+        let key = put_key(b"key\0with-prefix", 7);
+        let mut encoded = Vec::new();
+        key.encode_to(&mut encoded);
+
+        assert_eq!(make_index_key(&encoded), encoded);
+    }
+
+    #[compio::test]
+    async fn legacy_internal_key_sstable_is_rejected() {
+        const LEGACY_FOOTER_MAGIC: u64 = 0x11_45_14_19_19_81_00_00;
+
+        let dir = test_dir("legacy_key_encoding");
+        let path = dir.join("test.sst");
+        let mut writer = SsTableWriter::create(&path, &Options::default())
+            .await
+            .unwrap();
+        writer.add(&put_key(b"key", 1), b"value").await.unwrap();
+        writer.finish(1).await.unwrap();
+
+        let mut data = std::fs::read(&path).unwrap();
+        let magic_offset = data.len() - 8;
+        data[magic_offset..].copy_from_slice(&LEGACY_FOOTER_MAGIC.to_le_bytes());
+        std::fs::write(&path, data).unwrap();
+
+        assert!(matches!(
+            SsTableReader::open(&path).await,
+            Err(SsTableError::InvalidMagic),
+        ));
+        cleanup(&dir);
+    }
+
+    #[compio::test]
     async fn empty_sstable() {
         let dir = test_dir("empty");
         let path = dir.join("test.sst");
@@ -920,6 +1056,36 @@ mod tests {
         // Finishing with no entries should fail.
         let result = writer.finish(1).await;
         assert!(result.is_err());
+
+        cleanup(&dir);
+    }
+
+    #[compio::test]
+    async fn injected_write_failure_is_reported() {
+        let dir = test_dir("injected_write");
+        let path = dir.join("test.sst");
+        let options = Options::default();
+        let mut writer = SsTableWriter::create(&path, &options).await.unwrap();
+        writer.add(&put_key(b"key", 1), b"value").await.unwrap();
+
+        fault::fail_next_write();
+        let error = writer.finish(1).await.unwrap_err();
+        assert!(matches!(error, SsTableError::Io { .. }));
+
+        cleanup(&dir);
+    }
+
+    #[compio::test]
+    async fn injected_sync_failure_prevents_table_publication() {
+        let dir = test_dir("injected_sync");
+        let path = dir.join("test.sst");
+        let options = Options::default();
+        let mut writer = SsTableWriter::create(&path, &options).await.unwrap();
+        writer.add(&put_key(b"key", 1), b"value").await.unwrap();
+
+        fault::fail_next_sync();
+        let error = writer.finish(1).await.unwrap_err();
+        assert!(matches!(error, SsTableError::Io { .. }));
 
         cleanup(&dir);
     }
