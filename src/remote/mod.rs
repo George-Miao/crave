@@ -1,8 +1,18 @@
-//! Standalone server mode for CraveDB.
+//! Standalone TCP mode for the single-node Crave document database.
 //!
-//! This module provides the wire protocol and TCP server
-//! for running CraveDB as a standalone network-accessible database server.
-//! All types in this module are gated behind the `remote` feature.
+//! [`DocumentClient`] provides the typed client surface. [`Server`] accepts
+//! versioned frames and gives every connection one reusable document session.
 
+pub mod client;
+pub mod document_protocol;
 pub mod protocol;
 pub mod server;
+
+#[doc(inline)]
+pub use self::{
+    client::{ClientConfig, ClientError, DocumentClient},
+    document_protocol::{
+        DocumentRequest, DocumentResponse, DocumentWireCodec, ErrorCode, WireError,
+    },
+    server::{CraveCodec, CraveFramer, Server, ServerConfig, ServerError, WireFrame},
+};
